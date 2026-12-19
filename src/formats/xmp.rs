@@ -80,10 +80,7 @@ fn node_from(e: &BytesStart) -> Node {
     };
     for a in e.attributes().with_checks(false).flatten() {
         let k = String::from_utf8_lossy(a.key.as_ref()).into_owned();
-        let v = match a.unescape_value() {
-            Ok(v) => v.into_owned(),
-            Err(_) => String::from_utf8_lossy(&a.value).into_owned(),
-        };
+        let v = super::xmlutil::unescape_attr(&a.value);
         n.attrs.push((k, v));
     }
     n
@@ -117,12 +114,13 @@ fn parse_dom(xml: &str) -> Vec<Node> {
                 }
             }
             Ok(Event::Text(t)) => {
-                let s = match t.unescape() {
-                    Ok(s) => s.into_owned(),
-                    Err(_) => String::from_utf8_lossy(&t).into_owned(),
-                };
                 if let Some(top) = stack.last_mut() {
-                    top.text.push_str(&s);
+                    top.text.push_str(&String::from_utf8_lossy(&t));
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if let Some(top) = stack.last_mut() {
+                    top.text.push_str(&super::xmlutil::resolve_ref(&r));
                 }
             }
             Ok(Event::CData(c)) => {

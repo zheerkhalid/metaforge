@@ -42,6 +42,11 @@ fn load(bytes: &[u8]) -> Result<Document> {
         return Err("This is not a PDF file (the PDF header is missing).".into());
     }
     match std::panic::catch_unwind(|| Document::load_mem(bytes)) {
+        // lopdf rebuilds a damaged cross-reference table by scanning the file;
+        // such a file is damaged or cut short, so it is refused as before.
+        Ok(Ok(doc)) if doc.xref_recovery.is_some() => {
+            Err("This PDF could not be read; it may be damaged or incomplete.".into())
+        }
         Ok(Ok(doc)) => Ok(doc),
         Ok(Err(e)) => Err(format!(
             "This PDF could not be read; it may be damaged or incomplete ({e})."
@@ -642,7 +647,7 @@ fn read_hidden(doc: &Document, ex: &mut Extract) {
 
 fn page_contents(doc: &Document) -> Vec<Vec<u8>> {
     doc.page_iter()
-        .map(|p| doc.get_page_content(p).unwrap_or_default())
+        .map(|p| doc.get_page_content(p))
         .collect()
 }
 
@@ -1030,7 +1035,8 @@ mod tests {
     fn assert_valid(out: &[u8]) {
         let doc = Document::load_mem(out).unwrap();
         assert_eq!(doc.get_pages().len(), 1);
-        assert_eq!(page_contents(&doc), vec![SAMPLE_CONTENT.to_vec()]);
+        // lopdf ends each content stream it returns with a line break.
+        assert_eq!(page_contents(&doc), vec![[SAMPLE_CONTENT, b"\n"].concat()]);
         assert_eq!(saved_versions(out), 1);
     }
 

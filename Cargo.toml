@@ -1,7 +1,8 @@
 [package]
 name = "metaforge"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
+rust-version = "1.89"
 description = "See and remove hidden information in files (photo locations, author names, device serials) before you share them"
 authors = ["Zheer Khalid (https://zheer.dev)"]
 homepage = "https://zheer.dev"
@@ -29,15 +30,15 @@ rfd = { version = "0.15", default-features = false }
 # Per-user Explorer menu entry.
 winreg = "0.52"
 # Office and OpenDocument files are ZIP archives.
-zip = { version = "2.6", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 crc32fast = "1"
 # XML in Office, OpenDocument and XMP.
-quick-xml = "0.37"
+quick-xml = "0.41"
 # Audio tags (ID3, Vorbis comments, MP4 ilst, RIFF INFO).
 lofty = "0.22"
 # PDF objects (Info dictionary, XMP, full rewrite without old revisions).
-lopdf = { version = "0.36", default-features = false }
+lopdf = { version = "0.48", default-features = false }
 
 [dependencies.windows]
 version = "0.58"

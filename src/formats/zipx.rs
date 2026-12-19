@@ -32,7 +32,7 @@ impl Zip {
         let file = File::open(path).map_err(|e| format!("Could not open the file: {e}"))?;
         let archive = ZipArchive::new(BufReader::new(file)).map_err(zip_err)?;
         let names = (0..archive.len())
-            .map(|i| archive.name_for_index(i).unwrap_or_default().to_string())
+            .map(|i| archive.name_for_index(i).and_then(|n| n.ok()).unwrap_or_default().to_string())
             .collect();
         Ok(Zip { archive, names })
     }
@@ -106,13 +106,13 @@ pub fn rewrite(
     let mut order: Vec<usize> = (0..archive.len()).collect();
     if let Some(pos) = order
         .iter()
-        .position(|&i| archive.name_for_index(i) == Some("mimetype"))
+        .position(|&i| archive.name_for_index(i).and_then(|n| n.ok()).as_deref() == Some("mimetype"))
     {
         let i = order.remove(pos);
         order.insert(0, i);
     }
     for i in order {
-        let name = archive.name_for_index(i).unwrap_or_default().to_string();
+        let name = archive.name_for_index(i).and_then(|n| n.ok()).unwrap_or_default().to_string();
         let entry = plan.remove(&name).unwrap_or(Entry::Keep);
         copy_entry(&mut archive, &mut writer, i, &name, entry, reset_times)?;
     }
@@ -217,7 +217,7 @@ pub(crate) mod tests {
             w.start_file(*name, opts).unwrap();
             w.write_all(data).unwrap();
         }
-        w.set_comment("made by Test User");
+        w.set_comment("made by Test User").unwrap();
         w.finish().unwrap().into_inner()
     }
 
@@ -273,9 +273,9 @@ pub(crate) mod tests {
                 f.last_modified().unwrap(),
                 DateTime::default(),
                 "{}",
-                f.name()
+                f.name().unwrap()
             );
-            if f.name() == "mimetype" || f.name() == "c.bin" {
+            if f.name().unwrap() == "mimetype" || f.name().unwrap() == "c.bin" {
                 assert_eq!(f.compression(), CompressionMethod::Stored);
             }
             assert!(f.extra_data().is_none_or(|d| d.is_empty()));

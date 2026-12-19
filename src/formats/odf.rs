@@ -798,7 +798,7 @@ mod tests {
         let mut ar = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
         {
             let first = ar.by_index(0).unwrap();
-            assert_eq!(first.name(), "mimetype");
+            assert_eq!(first.name().unwrap(), "mimetype");
             assert_eq!(first.compression(), zip::CompressionMethod::Stored);
         }
         let mut z = Zip::open(path).unwrap();

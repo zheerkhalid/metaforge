@@ -59,10 +59,7 @@ fn element(start: &BytesStart, path: &[String]) -> Result<El, String> {
     for a in start.attributes().with_checks(false) {
         let a = a.map_err(err)?;
         let key = String::from_utf8_lossy(a.key.as_ref()).into_owned();
-        let value = a
-            .unescape_value()
-            .map(|v| v.into_owned())
-            .unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned());
+        let value = unescape_attr(&a.value);
         attrs.push((key, value));
     }
     Ok(El {
@@ -71,6 +68,29 @@ fn element(start: &BytesStart, path: &[String]) -> Result<El, String> {
         text: String::new(),
         path: path.to_vec(),
     })
+}
+
+/// An attribute value with its entity and character references resolved;
+/// the raw text when it holds an unknown or broken reference.
+pub(crate) fn unescape_attr(raw: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(raw);
+    match quick_xml::escape::unescape(&raw) {
+        Ok(v) => v.into_owned(),
+        Err(_) => raw.into_owned(),
+    }
+}
+
+/// The text of a `&name;` or `&#n;` reference in element content (quick-xml
+/// reports these as separate events); unknown entities stay as written.
+pub(crate) fn resolve_ref(r: &quick_xml::events::BytesRef) -> String {
+    if let Ok(Some(c)) = r.resolve_char_ref() {
+        return c.to_string();
+    }
+    let name = String::from_utf8_lossy(r);
+    match quick_xml::escape::resolve_predefined_entity(&name) {
+        Some(v) => v.to_string(),
+        None => format!("&{name};"),
+    }
 }
 
 fn reader(xml: &str) -> Reader<&[u8]> {
@@ -113,10 +133,7 @@ pub fn collect(xml: &str, want: impl Fn(&str) -> bool) -> Result<Vec<El>, String
                 stack.pop();
             }
             Event::Text(t) => {
-                let text = t
-                    .unescape()
-                    .map(|c| c.into_owned())
-                    .unwrap_or_else(|_| String::from_utf8_lossy(&t).into_owned());
+                let text = String::from_utf8_lossy(&t).into_owned();
                 for (_, idx) in &stack {
                     if let Some(i) = idx {
                         out[*i].text.push_str(&text);
@@ -125,6 +142,14 @@ pub fn collect(xml: &str, want: impl Fn(&str) -> bool) -> Result<Vec<El>, String
             }
             Event::CData(t) => {
                 let text = String::from_utf8_lossy(&t).into_owned();
+                for (_, idx) in &stack {
+                    if let Some(i) = idx {
+                        out[*i].text.push_str(&text);
+                    }
+                }
+            }
+            Event::GeneralRef(r) => {
+                let text = resolve_ref(&r);
                 for (_, idx) in &stack {
                     if let Some(i) = idx {
                         out[*i].text.push_str(&text);
