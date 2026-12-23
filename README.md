@@ -13,7 +13,7 @@ Photos can carry the GPS position where they were taken and the camera's serial 
   <img alt="Platform" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white" />
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-F5A623?style=for-the-badge" />
-  <img alt="EXE size" src="https://img.shields.io/badge/EXE-8.2%20MB-2549D6?style=for-the-badge" />
+  <img alt="EXE size" src="https://img.shields.io/badge/EXE-11.7%20MB-2549D6?style=for-the-badge" />
 </p>
 
 <p>
@@ -21,7 +21,7 @@ Photos can carry the GPS position where they were taken and the camera's serial 
   <img alt="Lossless" src="https://img.shields.io/badge/photos-lossless%20cleaning-2BD9A0?style=flat-square" />
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-2BD9A0?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-2BD9A0?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-125%20passing-2BD9A0?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-155%20passing-2BD9A0?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -39,7 +39,7 @@ Photos can carry the GPS position where they were taken and the camera's serial 
 ---
 
 > [!NOTE]
-> **First release.** Every format was tested with sample files that MetaForge's tests build themselves (invented names and places): reading, cleaning, editing and re-reading, with picture data checked to stay identical. Cleaned files were also opened with other tools: photos with Pillow, PDFs with pypdf, DOCX and ODT packages checked as ZIP and XML, and a real H.264 MP4 decoded by ffmpeg with identical frames. **Not yet tested:** opening the cleaned Office files in Word, Excel, PowerPoint or LibreOffice; photos straight from real phones and cameras (HEIC especially); very large files; and the installer itself. Please keep the default "save a copy" setting until you trust it with your own files.
+> Every format is tested with sample files that MetaForge's tests build themselves (invented names and places): reading, cleaning, editing and re-reading, with picture data checked to stay identical. Cleaned files were also opened with other tools: photos, multi-page TIFFs and animations made and compared with Pillow, music and an H.264 video with a position track decoded by ffmpeg with identical sound and frames, PDFs with pypdf, DOCX and ODT packages checked as ZIP and XML. **Not yet tested:** opening the cleaned Office files in Word, Excel, PowerPoint or LibreOffice; files straight from real phones, cameras, action cameras and drones (HEIC and DNG especially); very large files; and the installer itself. Please keep the default "save a copy" setting until you trust it with your own files.
 
 ## ✨ Features
 
@@ -65,6 +65,7 @@ Photos can carry the GPS position where they were taken and the camera's serial 
 - Save a copy with a suffix, save copies to a folder, or replace the originals
 - Batches with progress, then a before and after report
 - Every cleaned file is **read back and checked** before it replaces anything
+- Finds the **GPS track** action cameras and drones record along a video, and the photos **inside documents** with their own location
 
 </td>
 </tr>
@@ -97,15 +98,16 @@ Photos can carry the GPS position where they were taken and the camera's serial 
 
 | Kind | Formats | Read | Edit | Clean |
 |---|---|---|---|---|
-| Photos | JPEG, PNG, WebP, TIFF | EXIF (GPS, camera, lens, serials, thumbnail), XMP, IPTC, ICC, PNG text | ✓ | ✓ lossless |
+| Photos | JPEG, PNG, WebP, TIFF (all pages), DNG | EXIF (GPS, camera, lens, serials, thumbnail), XMP, IPTC, ICC, PNG text, extra pictures in a JPEG | ✓ | ✓ lossless |
+| | Camera raw (NEF, CR2, ARW…) | EXIF | | (shown only, never changed) |
 | | GIF | comments, XMP | comment | ✓ |
 | | HEIC / AVIF | EXIF, XMP | | ✓ (blanked in place) |
-| Documents | DOCX, XLSX, PPTX | properties, custom properties, comment and tracked-change authors, template, printer, thumbnail, hidden sheets, hidden slides, speaker notes | ✓ | ✓ |
-| | ODT, ODS, ODP | properties, user fields, comment and change authors, printer, thumbnail | ✓ | ✓ |
+| Documents | DOCX, XLSX, PPTX | properties, custom properties, comment and tracked-change authors, template, printer, thumbnail, pivot table users, hidden sheets, hidden slides, speaker notes, hidden details of the pictures inside | ✓ | ✓ |
+| | ODT, ODS, ODP | properties, user fields, comment and change authors, printer, thumbnail, hidden details of the pictures inside | ✓ | ✓ |
 | | PDF | Info dictionary, XMP, comment authors, document ID, older saved versions | ✓ | ✓ (full rewrite) |
 | | RTF | info group, generator, user properties, revision authors | ✓ | ✓ |
 | Audio | MP3, FLAC, OGG / Opus, WAV, M4A | ID3v1/v2 (incl. pictures), Vorbis comments, MP4 tags, RIFF INFO | ✓ | ✓ |
-| Video | MP4, MOV | GPS, phone make and model, software, dates, tags, XMP | ✓ | ✓ (in place) |
+| Video | MP4, MOV | GPS position, GPS and sensor tracks, phone make and model, software, dates, tags, XMP | ✓ | ✓ (in place) |
 | Any file | | NTFS alternate data streams (Zone.Identifier), file dates | dates | streams |
 
 Cleaning never re-encodes: photo pixels, audio frames and video data stay as they are. Large videos are cleaned in place by blanking metadata boxes, so the file size stays the same.
@@ -148,7 +150,7 @@ Get it from the [**latest release**](https://github.com/zheerkhalid/metaforge/re
 |---|---|
 | `MetaForge-Setup.exe` | Installer with shortcuts, the optional Explorer menu and an uninstaller |
 | `MetaForge-x.y.z-portable-x64.zip` | Portable: unzip and run |
-| `MetaForge.exe` | The bare 8.2 MB EXE |
+| `MetaForge.exe` | The bare 11.7 MB EXE |
 
 MetaForge works without administrator rights. Settings are kept in `%LOCALAPPDATA%\MetaForge`.
 
@@ -157,6 +159,7 @@ Good to know:
 - By default cleaned files are saved as **copies** (`photo_clean.jpg`); replacing the originals is a choice you make.
 - Comments, tracked changes, speaker notes and hidden sheets are part of a document's *content*. MetaForge removes the names attached to them and tells you they are there, but does not delete them; do that in the document's own program if they should not be shared.
 - Password-protected PDFs are shown but not changed.
+- A GPS track is found in GoPro (`gpmd`), Google (`camm`) and Sony / DJI data tracks and in drone subtitles. Dashcams that hide positions elsewhere in the file are not covered, and a video stored in fragments is shown but its track cannot be removed.
 - HEIC and AVIF photos are cleaned by blanking the metadata in place; editing them is not supported.
 - Windows traces (download notes, file dates) usually do not travel with a file when it is uploaded or e-mailed, but alternate streams can travel on NTFS drives and in some archive formats.
 

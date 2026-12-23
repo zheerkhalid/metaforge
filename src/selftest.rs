@@ -22,7 +22,11 @@ pub fn samples() -> Vec<(&'static str, Vec<u8>)> {
         ("paper.pdf", formats::pdf::sample()),
         ("letter.rtf", formats::rtf::sample()),
         ("song.mp3", formats::audio::sample()),
+        ("voice.opus", formats::audio::sample_opus()),
+        ("sound.wav", formats::audio::sample_wav()),
         ("clip.mp4", formats::mp4::sample()),
+        ("sheet.xlsx", formats::ooxml::sample_xlsx()),
+        ("slides.pptx", formats::ooxml::sample_pptx()),
     ]
 }
 

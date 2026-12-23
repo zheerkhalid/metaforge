@@ -1,28 +1,68 @@
 //! TIFF: the file is itself an EXIF-style structure. Cleaning and editing
-//! never move the picture: the new first directory (and its Exif and GPS
-//! directories) is appended to the file and the header points at it; the
-//! old directory tables and the values that were removed are zeroed, except
-//! where they share bytes with the strips or tiles. Later pages are kept.
+//! never move the picture: the new directories (one per page, with their Exif
+//! and GPS directories) are appended to the file and the header points at
+//! them; the old directory tables and the values that were removed are zeroed,
+//! except where they share bytes with the strips or tiles.
+//!
+//! DNG raw photos are TIFF files too and are cleaned like them, keeping the
+//! data a raw converter needs. The camera makers' own raw formats only look
+//! like TIFF: they hold undocumented offsets, so they are shown but never
+//! written.
 
 use super::exif::{Exif, IfdKind};
 use super::imgutil::{self, finish, read_file, text_of, write_file};
 use super::{iptc, xmp};
-use crate::meta::{CleanOptions, Edit, EditKey, Extract, Result};
+use crate::detect;
+use crate::meta::{Category, CleanOptions, Edit, EditKey, Extract, Field, Result};
+use std::collections::HashSet;
 use std::path::Path;
 
-fn parse(b: &[u8]) -> Result<Exif> {
+const RAW_EXTENSIONS: &[&str] = &[
+    "3fr", "arq", "arw", "cr2", "dcr", "dcs", "erf", "fff", "iiq", "k25", "kdc", "mef", "mos",
+    "nef", "nrw", "pef", "sr2", "srf", "srw",
+];
+
+const RAW_MESSAGE: &str = "This is a camera raw file. MetaForge shows what is inside but does not change it, because its picture could be lost. Export it as DNG or JPEG and clean that.";
+
+/// A raw photo in a camera maker's own format (not DNG).
+fn is_maker_raw(path: &Path, b: &[u8], x: &Exif) -> bool {
+    !x.is_dng()
+        && (RAW_EXTENSIONS.contains(&detect::extension(path).as_str())
+            || b.get(8..10) == Some(b"CR")
+            || (x.find(IfdKind::Ifd0, 0x014A).is_some() && x.find(IfdKind::Exif, 0x927C).is_some()))
+}
+
+/// The pages of the file, in order.
+fn parse(b: &[u8]) -> Result<Vec<Exif>> {
     if b.len() >= 4 && (b.starts_with(b"II+\0") || b.starts_with(b"MM\0+")) {
         return Err("BigTIFF files are not supported yet.".into());
     }
     if !(b.starts_with(b"II*\0") || b.starts_with(b"MM\0*")) {
         return Err("This is not a TIFF picture.".into());
     }
-    Exif::parse_tiff(b).ok_or_else(|| "The TIFF file is damaged.".to_string())
+    let first = Exif::parse_tiff(b).ok_or_else(|| "The TIFF file is damaged.".to_string())?;
+    let mut seen = HashSet::from([first.tables[0].0]);
+    let mut next = first.next_page;
+    let mut pages = vec![first];
+    while next != 0 {
+        if !seen.insert(next) {
+            return Err("The TIFF file is damaged (its pages run in a circle).".into());
+        }
+        // What cannot be read stays linked as it is.
+        let Some(page) = Exif::parse_page(b, next) else {
+            break;
+        };
+        next = page.next_page;
+        pages.push(page);
+    }
+    Ok(pages)
 }
 
 pub fn read(path: &Path) -> Result<Extract> {
     let b = read_file(path)?;
-    let x = parse(&b)?;
+    let pages = parse(&b)?;
+    let x = &pages[0];
+    let raw = is_maker_raw(path, &b, x);
     let mut ex = Extract {
         editable: vec![
             EditKey::Title,
@@ -35,23 +75,67 @@ pub fn read(path: &Path) -> Result<Extract> {
         ],
         ..Extract::default()
     };
+    if raw {
+        ex.editable.clear();
+        ex.notes.push(RAW_MESSAGE.into());
+    }
     if let Some((w, h)) = x.dimensions() {
         ex.fields.push(imgutil::dims_field(w as u64, h as u64));
     }
     ex.fields.extend(x.fields());
-    if x.next_page != 0 {
-        ex.notes.push(
-            "Only the first page's details are shown; the other pages are kept as they are.".into(),
-        );
+    if x.is_dng() {
+        if let Some(e) = x.find(IfdKind::Ifd0, 0xC614) {
+            ex.fields.push(
+                Field::new(
+                    "exif:0xC614",
+                    "Camera type (raw converters need it)",
+                    text_of(&e.data),
+                    Category::Technical,
+                    "DNG",
+                )
+                .fixed(),
+            );
+        }
+    }
+    if pages.len() > 1 {
+        // Scanners write the same details on every page: show each once.
+        let mut seen: HashSet<(String, String)> = ex
+            .fields
+            .iter()
+            .map(|f| (f.id.clone(), f.value.clone()))
+            .collect();
+        for (i, page) in pages.iter().enumerate().skip(1) {
+            for mut f in page.fields() {
+                if f.category == Category::Technical
+                    || !seen.insert((f.id.clone(), f.value.clone()))
+                {
+                    continue;
+                }
+                f.id = format!("page{}:{}", i + 1, f.id);
+                f.label = format!("{} (page {})", f.label, i + 1);
+                f.edit = None;
+                ex.fields.push(f);
+            }
+        }
+        ex.notes.push(format!(
+            "This file has {} pages. Cleaning covers all of them; edits change the first page.",
+            pages.len()
+        ));
+    }
+    if pages.last().is_some_and(|x| x.next_page != 0) {
+        ex.notes.push(format!(
+            "Page {} is damaged; it is not shown and stays as it is.",
+            pages.len() + 1
+        ));
     }
     finish(&mut ex);
     Ok(ex)
 }
 
-/// The strip or tile data ranges of the first page.
+/// The strip or tile data ranges of one page.
 fn image_ranges(x: &Exif) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
-    for (offs, counts) in [(0x0111, 0x0117), (0x0144, 0x0145)] {
+    for (offs, counts) in [(0x0111, 0x0117), (0x0144, 0x0145), (0x0201, 0x0202)] {
         let (Some(o), Some(c)) = (x.find(IfdKind::Ifd0, offs), x.find(IfdKind::Ifd0, counts))
         else {
             continue;
@@ -65,33 +149,53 @@ fn image_ranges(x: &Exif) -> Vec<(u64, u64)> {
     out
 }
 
-/// The original file with `new`'s directories appended and the header
-/// pointing at them; freed bytes of `old` are zeroed.
-fn write_appended(orig: &[u8], old: &Exif, new: &Exif) -> Vec<u8> {
+/// The original file with the directories of the `new` pages appended and the
+/// header pointing at them; freed bytes of the `old` pages are zeroed.
+fn write_appended(orig: &[u8], old: &[Exif], new: &[Exif]) -> Vec<u8> {
     let mut out = orig.to_vec();
-    let mut protected = image_ranges(new);
-    protected.extend(
-        new.used_ranges()
-            .into_iter()
-            .map(|(a, n)| (a as u64, n as u64)),
-    );
-    protected.push((0, 8));
-    if new.next_page != 0 {
-        // The next page's table is not ours to touch.
-        protected.push((new.next_page as u64, 2));
+    // What must survive, as sorted ranges without overlaps.
+    let mut protected: Vec<(u64, u64)> = vec![(0, 8)];
+    for x in new {
+        let used = x.used_ranges().into_iter();
+        let used = used.map(|(a, n)| (a as u64, n as u64));
+        protected.extend(
+            image_ranges(x)
+                .into_iter()
+                .chain(used)
+                .map(|(a, n)| (a, a + n)),
+        );
     }
-    let overlaps = |a: u64, n: u64| protected.iter().any(|&(b, m)| a < b + m && b < a + n);
-    for (a, n) in old.freed_ranges(new) {
-        let (a, n) = (a as u64, n as u64);
-        if !overlaps(a, n) && a + n <= out.len() as u64 {
-            out[a as usize..(a + n) as usize].fill(0);
+    protected.sort_unstable();
+    protected.dedup_by(|b, a| {
+        let joins = b.0 <= a.1;
+        if joins {
+            a.1 = a.1.max(b.1);
+        }
+        joins
+    });
+    let overlaps = |a: u64, n: u64| {
+        let i = protected.partition_point(|&(_, end)| end <= a);
+        protected.get(i).is_some_and(|&(start, _)| start < a + n)
+    };
+    let kept: HashSet<(u32, u32)> = new.iter().flat_map(|x| x.used_ranges()).collect();
+    for x in old {
+        for (a, n) in x.freed_ranges(&kept) {
+            let (a, n) = (a as u64, n as u64);
+            if !overlaps(a, n) && a + n <= out.len() as u64 {
+                out[a as usize..(a + n) as usize].fill(0);
+            }
         }
     }
-    let at = new.emit(&mut out);
-    let b = if new.le {
-        at.to_le_bytes()
+    let mut next = new.last().map_or(0, |x| x.next_page);
+    for x in new.iter().rev() {
+        let mut x = x.clone();
+        x.next_page = next;
+        next = x.emit(&mut out);
+    }
+    let b = if new[0].le {
+        next.to_le_bytes()
     } else {
-        at.to_be_bytes()
+        next.to_be_bytes()
     };
     out[4..8].copy_from_slice(&b);
     out
@@ -99,10 +203,15 @@ fn write_appended(orig: &[u8], old: &Exif, new: &Exif) -> Vec<u8> {
 
 pub fn clean(src: &Path, dst: &Path, opts: &CleanOptions) -> Result<()> {
     let b = read_file(src)?;
-    let x = parse(&b)?;
-    let mut y = x.clone();
-    y.strip(opts);
-    write_file(dst, &write_appended(&b, &x, &y))
+    let old = parse(&b)?;
+    if is_maker_raw(src, &b, &old[0]) {
+        return Err(RAW_MESSAGE.into());
+    }
+    let mut new = old.clone();
+    for page in &mut new {
+        page.strip(opts);
+    }
+    write_file(dst, &write_appended(&b, &old, &new))
 }
 
 fn edit_model(x: &Exif, edits: &[Edit]) -> Result<Exif> {
@@ -133,15 +242,21 @@ fn edit_model(x: &Exif, edits: &[Edit]) -> Result<Exif> {
 
 pub fn edit(src: &Path, dst: &Path, edits: &[Edit]) -> Result<()> {
     let b = read_file(src)?;
-    let x = parse(&b)?;
-    let y = edit_model(&x, edits)?;
-    write_file(dst, &write_appended(&b, &x, &y))
+    let old = parse(&b)?;
+    if is_maker_raw(src, &b, &old[0]) {
+        return Err(RAW_MESSAGE.into());
+    }
+    let mut new = old.clone();
+    new[0] = edit_model(&old[0], edits)?;
+    write_file(dst, &write_appended(&b, &old, &new))
 }
 
 /// A small TIFF with known invented metadata (EXIF, GPS, XMP, IPTC, ICC).
 pub fn sample() -> Vec<u8> {
     let base = imgutil::encode_sample(image::ImageFormat::Tiff);
-    let x = parse(&base).expect("the encoder writes a valid TIFF");
+    let x = parse(&base)
+        .expect("the encoder writes a valid TIFF")
+        .remove(0);
     let s = super::exif::sample(None);
     let mut y = x.clone();
     for e in s.ifd0.iter().chain([
@@ -154,7 +269,7 @@ pub fn sample() -> Vec<u8> {
     y.exif = s.exif;
     y.gps = s.gps;
     y.interop = s.interop;
-    write_appended(&base, &x, &y)
+    write_appended(&base, &[x], &[y])
 }
 
 #[cfg(test)]
@@ -166,7 +281,7 @@ mod tests {
 
     fn strips(b: &[u8]) -> Vec<u8> {
         let x = parse(b).unwrap();
-        image_ranges(&x)
+        image_ranges(&x[0])
             .into_iter()
             .flat_map(|(a, n)| b[a as usize..(a + n) as usize].to_vec())
             .collect()
@@ -254,6 +369,132 @@ mod tests {
         );
         assert_eq!(strips(&bare), strips(&b));
         same_pixels(&bare, &b);
+    }
+
+    /// `sample()` with a second page that shares the picture data.
+    fn two_pages() -> Vec<u8> {
+        let b = sample();
+        let one = parse(&b).unwrap();
+        let mut two = one[0].clone();
+        for e in &mut two.ifd0 {
+            // Own values, away from the first page's.
+            if e.tag != 0x0111 && e.tag != 0x0117 {
+                e.src = None;
+            }
+        }
+        two.exif.iter_mut().for_each(|e| e.src = None);
+        two.gps.iter_mut().for_each(|e| e.src = None);
+        two.set(IfdKind::Ifd0, Exif::ascii(0x013B, "Second Scanner Person"));
+        write_appended(&b, &one, &[one[0].clone(), two])
+    }
+
+    #[test]
+    fn every_page_is_shown_and_cleaned() {
+        let t = Tmp::new("tiff-pages");
+        let b = two_pages();
+        assert_eq!(parse(&b).unwrap().len(), 2);
+        let src = t.file("a.tif", &b);
+        let ex = read(&src).unwrap();
+        assert_eq!(
+            value(&ex, "page2:exif:0x013B"),
+            Some("Second Scanner Person")
+        );
+        // The same on both pages: shown once.
+        assert!(!has(&ex, "page2:exif:0x0110"));
+        let dst = t.path("b.tif");
+        for o in [
+            CleanOptions::everything(),
+            CleanOptions::only(&[Category::People]),
+        ] {
+            clean(&src, &dst, &o).unwrap();
+            let c = std::fs::read(&dst).unwrap();
+            let pages = parse(&c).unwrap();
+            assert_eq!(pages.len(), 2);
+            assert!(!c.windows(14).any(|w| w == b"Second Scanner"));
+            assert!(!has(&read(&dst).unwrap(), "page2:exif:0x013B"));
+            assert_eq!(strips(&b), strips(&c));
+            assert_eq!(image_ranges(&pages[0]), image_ranges(&pages[1]));
+            same_pixels(&b, &c);
+        }
+        // An edit of page 1 leaves page 2 alone.
+        edit(&src, &dst, &[Edit::set(EditKey::Author, "New")]).unwrap();
+        let ex = read(&dst).unwrap();
+        assert_eq!(
+            value(&ex, "page2:exif:0x013B"),
+            Some("Second Scanner Person")
+        );
+        // Pages in a circle are damage, not an endless loop.
+        let mut round = b.clone();
+        let at = parse(&b).unwrap()[1].tables[0];
+        let next = (at.0 + at.1 - 4) as usize;
+        let head: [u8; 4] = b[4..8].try_into().unwrap();
+        round[next..next + 4].copy_from_slice(&head);
+        assert!(parse(&round).is_err());
+    }
+
+    #[test]
+    fn dng_keeps_what_raw_converters_need() {
+        let base = sample();
+        let old = parse(&base).unwrap();
+        let mut y = old[0].clone();
+        let keep = [
+            Exif::bytes(0xC612, 1, vec![1, 4, 0, 0]),
+            Exif::ascii(0xC614, "ExampleCam EC-100"),
+            y.rationals(0xC621, &[(1, 2), (3, 4), (5, 6)]),
+            y.rationals(0xC628, &[(1, 2), (1, 1), (2, 3)]),
+            y.long(0xCD30, 5),
+        ];
+        for e in &keep {
+            y.set(IfdKind::Ifd0, e.clone());
+        }
+        y.set(IfdKind::Ifd0, Exif::ascii(0xC62F, "DNG-SERIAL-77"));
+        y.set(IfdKind::Ifd0, Exif::ascii(0xC68B, "IMG_0042_ORIG.CR2"));
+        let b = write_appended(&base, &old, &[y]);
+        let t = Tmp::new("tiff-dng");
+        let src = t.file("a.dng", &b);
+        let ex = read(&src).unwrap();
+        assert_eq!(value(&ex, "exif:0xC62F"), Some("DNG-SERIAL-77"));
+        assert!(ex
+            .fields
+            .iter()
+            .any(|f| f.id == "exif:0xC614" && !f.removable));
+        let dst = t.path("b.dng");
+        clean(&src, &dst, &CleanOptions::everything()).unwrap();
+        let c = std::fs::read(&dst).unwrap();
+        let z = parse(&c).unwrap().remove(0);
+        for e in &keep {
+            assert_eq!(
+                z.find(IfdKind::Ifd0, e.tag).unwrap().data,
+                e.data,
+                "{:x}",
+                e.tag
+            );
+        }
+        assert!(!c
+            .windows(10)
+            .any(|w| w == b"DNG-SERIAL" || w == b"IMG_0042_O"));
+        let ex = read(&dst).unwrap();
+        assert!(!has(&ex, "exif:0x0110") && ex.gps.is_none());
+        assert_eq!(strips(&b), strips(&c));
+    }
+
+    #[test]
+    fn camera_makers_raw_files_are_never_written() {
+        let t = Tmp::new("tiff-raw");
+        let b = sample();
+        let mut cr2 = b.clone();
+        cr2[8..10].copy_from_slice(b"CR");
+        for (name, bytes) in [("a.nef", &b), ("a.ARW", &b), ("renamed.tif", &cr2)] {
+            let src = t.file(name, bytes);
+            let ex = read(&src).unwrap();
+            assert_eq!(value(&ex, "exif:0x0110"), Some(s::MODEL));
+            assert!(ex.editable.is_empty());
+            let dst = t.path("out");
+            let e = clean(&src, &dst, &CleanOptions::everything()).unwrap_err();
+            assert!(e.contains("camera raw"));
+            assert!(edit(&src, &dst, &[Edit::set(EditKey::Title, "x")]).is_err());
+            assert!(!dst.exists());
+        }
     }
 
     #[test]

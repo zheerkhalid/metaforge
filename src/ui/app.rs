@@ -103,6 +103,12 @@ pub struct App {
     pub(super) logo: Option<TextureHandle>,
     shot: Option<Shot>,
     last_poll: Instant,
+    /// Files handed over for cleaning while a dialog was open; offered when
+    /// it closes.
+    pub(super) clean_later: Vec<PathBuf>,
+    /// The window was closed during a clean: it closes when the file being
+    /// written is finished.
+    closing: bool,
 }
 
 /// Starts the window.
@@ -194,6 +200,8 @@ impl App {
                 requested: false,
             }),
             last_poll: Instant::now(),
+            clean_later: Vec::new(),
+            closing: false,
         };
         if demo {
             let view = options.view.as_deref().unwrap_or("files");
@@ -417,13 +425,7 @@ impl App {
                 Msg::BatchDone { paths, clean } => {
                     self.reading = self.reading.saturating_sub(1);
                     if clean && !paths.is_empty() {
-                        for item in &mut self.items {
-                            item.selected = paths.contains(&item.meta.path);
-                        }
-                        if let Some(i) = self.index_of(&paths[0]) {
-                            self.current = Some(i);
-                        }
-                        self.open_clean();
+                        self.offer_clean(paths);
                     }
                 }
                 Msg::CleanProgress(r) => {
@@ -446,6 +448,58 @@ impl App {
         }
     }
 
+    /// Opens the clean dialog for files handed over by Explorer. Explorer
+    /// starts one copy per selected file, so a selection arrives in several
+    /// parts: later parts join a dialog that is still being set up, and wait
+    /// for any other dialog.
+    pub(super) fn offer_clean(&mut self, paths: Vec<PathBuf>) {
+        let joins = matches!(&self.clean, Some(d) if matches!(d.phase, Phase::Setup));
+        if !joins && self.modal_open() {
+            self.clean_later.extend(paths);
+            return;
+        }
+        for item in &mut self.items {
+            let given = paths.contains(&item.meta.path);
+            item.selected = given || (joins && item.selected);
+        }
+        if let Some(d) = self.clean.as_mut().filter(|_| joins) {
+            for p in paths {
+                if !d.paths.contains(&p) {
+                    d.paths.push(p);
+                }
+            }
+            return;
+        }
+        if let Some(i) = self.index_of(&paths[0]) {
+            self.current = Some(i);
+        }
+        self.open_clean();
+    }
+
+    /// Closing the window during a clean first finishes the file being
+    /// written, so no half-written copy is left behind.
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        let running = match &self.clean {
+            Some(d) => match &d.phase {
+                Phase::Running { cancel, .. } => Some(cancel.clone()),
+                _ => None,
+            },
+            None => None,
+        };
+        match running {
+            Some(cancel) if ctx.input(|i| i.viewport().close_requested()) => {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.closing = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            None if self.closing => {
+                self.closing = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            _ => {}
+        }
+    }
+
     /// Paths handed over by Explorer while the window is open.
     fn poll_handoff(&mut self) {
         if self.demo || self.shot.is_some() || self.last_poll.elapsed() < Duration::from_millis(500)
@@ -453,7 +507,9 @@ impl App {
             return;
         }
         self.last_poll = Instant::now();
-        let notes = handoff::drain(&settings::app_dir());
+        let Some(notes) = handoff::drain(&settings::app_dir()) else {
+            return;
+        };
         let mut show = Vec::new();
         let mut clean = Vec::new();
         for (intent, path) in notes {
@@ -462,9 +518,9 @@ impl App {
                 Intent::Clean => clean.push(path),
             }
         }
-        if !show.is_empty() || !clean.is_empty() {
-            self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        }
+        self.ctx
+            .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         self.add_paths(show, false);
         self.add_paths(clean, true);
     }
@@ -485,6 +541,24 @@ impl App {
     // ----------------------------------------------------------------------------------
     // Selection
     // ----------------------------------------------------------------------------------
+
+    /// Runs an action from the right-click menu of file `i`: on the ticked
+    /// files if it is one of them, otherwise on that file alone.
+    pub(super) fn on_row(&mut self, i: usize, action: fn(&mut App)) {
+        if self.items[i].selected {
+            return action(self);
+        }
+        let ticked: HashSet<PathBuf> = self
+            .items
+            .iter_mut()
+            .filter_map(|item| std::mem::take(&mut item.selected).then(|| item.meta.path.clone()))
+            .collect();
+        self.current = Some(i);
+        action(self);
+        for item in &mut self.items {
+            item.selected |= ticked.contains(&item.meta.path);
+        }
+    }
 
     /// The files the actions work on: the ticked ones, or else the one shown.
     pub(super) fn selection(&self) -> Vec<usize> {
@@ -597,8 +671,8 @@ impl App {
         self.thumbs.insert(meta.path.clone(), None);
         let path = meta.path.clone();
         self.spawn(move |send| {
-            let image = image::open(&path).ok().map(|img| {
-                let small = img.thumbnail(360, 360).to_rgba8();
+            let image = load_preview(&path).map(|img| {
+                let small = img.to_rgba8();
                 let (w, h) = small.dimensions();
                 egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &small)
             });
@@ -1085,9 +1159,29 @@ impl App {
     }
 }
 
+/// A small, upright version of a picture. The contents decide the format, not
+/// the extension.
+fn load_preview(path: &Path) -> Option<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let img = image::DynamicImage::from_decoder(decoder).ok()?;
+    let mut small = img.thumbnail(360, 360);
+    small.apply_orientation(orientation);
+    Some(small)
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_messages();
+        self.handle_close(ctx);
         self.handle_screenshot(ctx);
         self.poll_handoff();
         self.handle_keys(ctx);
@@ -1116,6 +1210,10 @@ impl eframe::App for App {
         self.edit_dialog(ctx);
         self.dates_dialog(ctx);
         self.about_dialog(ctx);
+        if !self.clean_later.is_empty() && !self.modal_open() {
+            let paths = std::mem::take(&mut self.clean_later);
+            self.offer_clean(paths);
+        }
         self.handle_drop(ctx);
         self.toasts_ui(ctx);
         self.save_settings_if_changed();

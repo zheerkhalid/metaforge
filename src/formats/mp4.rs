@@ -5,10 +5,12 @@
 //! never loaded into memory. Cleaning copies the file and patches the copy in
 //! place: removed boxes become `free` boxes of the same size with a zeroed
 //! payload and timestamps are zeroed, so the file size and every chunk offset
-//! (`stco` / `co64`) stay valid. Editing writes the iTunes-style `ilst` with
+//! (`stco` / `co64`) stay valid. A GPS or sensor track goes the same way: its
+//! samples are zeroed and its `trak` becomes a `free` box. Editing writes the iTunes-style `ilst` with
 //! lofty (which fixes the chunk offsets) and then frees older copies of the
 //! edited values stored elsewhere (QuickTime `udta` or `mdta` items).
 
+use super::mp4track::{self, Content, Tables};
 use crate::meta::{
     Category, CleanOptions, Edit, EditKey, Extract, Field, Flag, GeoPoint, Kind, Result,
 };
@@ -147,6 +149,8 @@ enum Patch {
     Free(Bx),
     /// These byte ranges are zeroed (timestamps).
     Zeros(Vec<(u64, u64)>),
+    /// A data track: its samples are zeroed, then the track box is freed.
+    Track(Bx, mp4track::Ranges),
     /// An XMP packet: stripped in place, or freed.
     Xmp { bx: Bx, payload: u64 },
 }
@@ -166,6 +170,9 @@ struct Track {
     codec: Option<[u8; 4]>,
     channels: u16,
     sample_rate: u32,
+    /// The start of the sample description (names what a data track holds).
+    description: Vec<u8>,
+    tables: Tables,
 }
 
 #[derive(Default)]
@@ -178,8 +185,13 @@ struct Scan {
     gps: Option<GeoPoint>,
     brand: Option<[u8; 4]>,
     duration: Option<f64>,
-    tracks: Vec<Track>,
+    tracks: Vec<(Bx, Track)>,
     has_moov: bool,
+    /// The file is in fragments: samples are not all listed in `moov`.
+    fragments: bool,
+    /// The media data boxes.
+    mdat: Vec<Bx>,
+    notes: Vec<String>,
 }
 
 impl Scan {
@@ -468,13 +480,96 @@ fn walk_top(f: &mut File, len: u64, sc: &mut Scan) -> Result<()> {
                 sc.has_moov = true;
                 walk_moov(f, b, sc)?;
             }
+            b"mdat" => sc.mdat.push(b),
             b"uuid" => uuid_box(f, b, sc)?,
             _ => {}
         }
     }
+    data_tracks(f, sc)?;
     if !sc.has_moov {
         return Err("The movie header (moov) is missing; the file may be incomplete.".into());
     }
+    Ok(())
+}
+
+/// Shows the tracks that hold positions or other sensor data.
+fn data_tracks(f: &mut File, sc: &mut Scan) -> Result<()> {
+    let tracks = std::mem::take(&mut sc.tracks);
+    for (n, (trak, t)) in tracks.iter().enumerate() {
+        let codec = t.codec.unwrap_or_default();
+        if !matches!(&t.handler, b"meta" | b"text" | b"sbtl" | b"subt") {
+            continue;
+        }
+        let samples = t.tables.samples().filter(|_| !sc.fragments);
+        let found = mp4track::content(
+            &t.handler,
+            &codec,
+            &t.description,
+            samples.as_deref().unwrap_or(&[]),
+            |at, len| read_at(f, at, len).ok(),
+        );
+        // Only bytes that surely belong to this track alone may be zeroed.
+        let ranges = samples.filter(|s| {
+            let mut starts: Vec<u64> = tracks
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| *k != n)
+                .flat_map(|(_, (_, o))| o.tables.chunks())
+                .collect();
+            starts.sort_unstable();
+            s.iter().filter(|r| r.1 > 0).all(|&(at, len)| {
+                let next = starts.get(starts.partition_point(|&x| x < at));
+                next.is_none_or(|&x| x >= at + len)
+                    && sc
+                        .mdat
+                        .iter()
+                        .any(|m| at >= m.body() && at + len <= m.end())
+            })
+        });
+        let (label, value, category, flag) = match found {
+            Content::Other => continue,
+            Content::Gps(p) => {
+                if sc.gps.is_none() {
+                    sc.gps = p;
+                }
+                let value = match p {
+                    Some(p) => format!("Positions along the whole video, first {}", p.display()),
+                    None => "Camera data with positions along the video".to_string(),
+                };
+                ("GPS track", value, Category::Location, Flag::Location)
+            }
+            Content::Sensors => (
+                "Sensor track",
+                format!(
+                    "Camera or phone sensor data along the video ({})",
+                    fourcc(codec).trim()
+                ),
+                Category::Hidden,
+                Flag::Hidden,
+            ),
+        };
+        let mut field = Field::new(
+            format!("mp4:track{}", n + 1),
+            label,
+            value,
+            category,
+            "Data track",
+        )
+        .flag(flag);
+        let ranges = ranges.unwrap_or_else(|| {
+            field = field.clone().fixed();
+            sc.notes.push(format!(
+                "The {} of this video is stored in a way MetaForge cannot remove safely. Convert the video with another program to get rid of it.",
+                label.replace("Sensor", "sensor")
+            ));
+            Vec::new()
+        });
+        sc.items.push(Item {
+            field,
+            patch: Patch::Track(*trak, ranges),
+        });
+    }
+    sc.tracks = tracks;
     Ok(())
 }
 
@@ -507,8 +602,9 @@ fn walk_moov(f: &mut File, moov: Bx, sc: &mut Scan) -> Result<()> {
             b"trak" => {
                 let mut t = Track::default();
                 walk_trak(f, b, sc, &mut t)?;
-                sc.tracks.push(t);
+                sc.tracks.push((b, t));
             }
+            b"mvex" => sc.fragments = true,
             b"udta" => udta(f, b, sc)?,
             b"meta" => meta(f, b, sc)?,
             b"uuid" => uuid_box(f, b, sc)?,
@@ -543,7 +639,8 @@ fn walk_trak(f: &mut File, parent: Bx, sc: &mut Scan, t: &mut Track) -> Result<(
             }
             b"mdia" | b"minf" | b"stbl" => walk_trak(f, b, sc, t)?,
             b"stsd" => {
-                let p = read_at(f, b.body(), b.body_len().min(64))?;
+                let p = read_at(f, b.body(), b.body_len().min(8192))?;
+                t.description = p.clone();
                 if p.len() >= 16 {
                     t.codec = Some([p[12], p[13], p[14], p[15]]);
                     let e = &p[8..];
@@ -561,6 +658,15 @@ fn walk_trak(f: &mut File, parent: Bx, sc: &mut Scan, t: &mut Track) -> Result<(
                         _ => {}
                     }
                 }
+            }
+            b"stsc" => t.tables.stsc = body(f, b)?,
+            b"stsz" | b"stz2" => {
+                t.tables.stsz = body(f, b)?;
+                t.tables.compact_sizes = &b.kind == b"stz2";
+            }
+            b"stco" | b"co64" => {
+                t.tables.stco = body(f, b)?;
+                t.tables.wide_offsets = &b.kind == b"co64";
             }
             b"udta" => udta(f, b, sc)?,
             b"meta" => meta(f, b, sc)?,
@@ -797,7 +903,8 @@ fn technical(sc: &Scan) -> Vec<Field> {
     if let Some(d) = sc.duration {
         out.push(tech("mp4:duration", "Duration", duration_text(d)));
     }
-    if let Some(t) = sc.tracks.iter().find(|t| &t.handler == b"vide") {
+    let track = |kind: &[u8; 4]| sc.tracks.iter().map(|t| &t.1).find(|t| &t.handler == kind);
+    if let Some(t) = track(b"vide") {
         if let Some((w, h)) = t.dims {
             out.push(tech("mp4:video:size", "Video size", format!("{w} x {h}")));
         }
@@ -805,7 +912,7 @@ fn technical(sc: &Scan) -> Vec<Field> {
             out.push(tech("mp4:video:codec", "Video codec", codec_name(c)));
         }
     }
-    if let Some(t) = sc.tracks.iter().find(|t| &t.handler == b"soun") {
+    if let Some(t) = track(b"soun") {
         if let Some(c) = t.codec {
             out.push(tech("mp4:audio:codec", "Audio codec", codec_name(c)));
         }
@@ -838,6 +945,7 @@ pub(crate) fn read_as(path: &Path, kind: Kind) -> Result<Extract> {
     let sc = scan(path)?;
     let mut ex = Extract {
         gps: sc.gps,
+        notes: sc.notes.clone(),
         ..Extract::default()
     };
     let mut created = None;
@@ -892,7 +1000,7 @@ pub(crate) fn taken_text(v: &str) -> Option<String> {
 
 fn zero(f: &mut File, off: u64, len: u64) -> Result<()> {
     f.seek(SeekFrom::Start(off)).map_err(io_err)?;
-    let chunk = vec![0u8; 64 * 1024];
+    let chunk = [0u8; 4096];
     let mut left = len;
     while left > 0 {
         let n = left.min(chunk.len() as u64) as usize;
@@ -919,6 +1027,12 @@ fn apply(path: &Path, items: &[&Item], blocks: &[Bx], opts: Option<&CleanOptions
     for it in items {
         match &it.patch {
             Patch::Free(b) => free_box(&mut f, *b)?,
+            Patch::Track(trak, samples) => {
+                for &(o, w) in samples {
+                    zero(&mut f, o, w)?;
+                }
+                free_box(&mut f, *trak)?;
+            }
             Patch::Zeros(ranges) => {
                 for &(o, w) in ranges {
                     zero(&mut f, o, w)?;
@@ -956,7 +1070,7 @@ fn apply(path: &Path, items: &[&Item], blocks: &[Bx], opts: Option<&CleanOptions
 
 pub fn clean(src: &Path, dst: &Path, opts: &CleanOptions) -> Result<()> {
     let sc = scan(src)?;
-    std::fs::copy(src, dst).map_err(|e| format!("Could not write the cleaned copy: {e}"))?;
+    crate::util::copy_writable(src, dst)?;
     let items: Vec<&Item> = sc
         .items
         .iter()
@@ -979,7 +1093,7 @@ pub fn edit(src: &Path, dst: &Path, edits: &[Edit]) -> Result<()> {
     for e in edits {
         check_edit(e)?;
     }
-    std::fs::copy(src, dst).map_err(|e| format!("Could not write the edited copy: {e}"))?;
+    crate::util::copy_writable(src, dst)?;
     let mut file = File::open(dst).map_err(io_err)?;
     let parsed = Mp4File::read_from(&mut file, ParseOptions::new().read_properties(false))
         .map_err(|e| format!("The MP4 tags could not be read ({e})."))?;
@@ -1450,6 +1564,126 @@ mod tests {
         let ex = read(&mov).unwrap();
         assert!(ex.gps.is_some());
         assert_eq!(get(&ex, "mp4:ftyp").unwrap().value, "qt");
+    }
+
+    /// The sample with a third track of `kind` whose one sample is `data`.
+    fn with_data_track(handler: &[u8; 4], codec: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let base = sample();
+        let moov = base.windows(4).position(|w| w == b"moov").unwrap() - 4;
+        let len = be32(&base, moov) as usize;
+        let build = |off: u32| {
+            // An audio track with another handler and codec.
+            let mut tr = trak(3, false, off, data.len() as u32);
+            for (from, to) in [(b"soun", handler), (b"mp4a", codec)] {
+                let i = tr.windows(4).position(|w| w == from).unwrap();
+                tr[i..i + 4].copy_from_slice(to);
+            }
+            tr
+        };
+        let grow = build(0).len();
+        let mut head = base[..moov + len].to_vec();
+        // The other tracks' data moves by the size of the new box.
+        let mut at = 0;
+        while let Some(i) = head[at..].windows(4).position(|w| w == b"stco") {
+            let p = at + i + 12;
+            let v = be32(&head, p) + grow as u32;
+            head[p..p + 4].copy_from_slice(&v.to_be_bytes());
+            at = p;
+        }
+        head[moov..moov + 4].copy_from_slice(&((len + grow) as u32).to_be_bytes());
+        head.extend(build((base.len() + grow + 8) as u32));
+        head.extend(&base[moov + len..]);
+        head.extend(mk(b"mdat", data));
+        head
+    }
+
+    fn gopro_sample() -> Vec<u8> {
+        let words = |v: &[u32]| v.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
+        let mut b = b"SCALl\x04\0\x05".to_vec();
+        b.extend(words(&[10_000_000, 10_000_000, 1000, 1000, 100]));
+        b.extend(b"GPS5l\x14\0\x01");
+        b.extend(words(&[355_550_000, 444_440_000, 5, 6, 7]));
+        b
+    }
+
+    #[test]
+    fn gps_track_is_shown_and_removed() {
+        let t = Tmp::new("gpstrack");
+        let bytes = with_data_track(b"meta", b"gpmd", &gopro_sample());
+        let src = t.file("a.mp4", &bytes);
+        let ex = read(&src).unwrap();
+        let f = get(&ex, "mp4:track3").unwrap();
+        assert_eq!(
+            (f.label.as_str(), f.flag),
+            ("GPS track", Some(Flag::Location))
+        );
+        assert!(f.value.contains("35.555000, 44.444000"), "{f:?}");
+        assert!(f.removable && ex.notes.is_empty(), "{:?}", ex.notes);
+        let dst = t.0.join("b.mp4");
+        let sound_and_picture = |b: &[u8]| {
+            let i = b.windows(4).position(|w| w == b"mdat").unwrap();
+            b[i..i + 4096].to_vec()
+        };
+        for opts in [
+            CleanOptions::only(&[Category::Location]),
+            CleanOptions::everything(),
+        ] {
+            clean(&src, &dst, &opts).unwrap();
+            let out = std::fs::read(&dst).unwrap();
+            assert_eq!(out.len(), bytes.len());
+            assert_eq!(sound_and_picture(&out), sound_and_picture(&bytes));
+            assert!(!contains(&out, b"GPS5") && !contains(&out, b"gpmd"));
+            let ex = read(&dst).unwrap();
+            assert!(leftovers(&ex, &opts).is_empty());
+            assert!(ex.gps.is_none() && get(&ex, "mp4:track3").is_none());
+            assert!(get(&ex, "mp4:audio:codec").is_some());
+        }
+        // Not asked for: it stays.
+        clean(&src, &dst, &CleanOptions::only(&[Category::Device])).unwrap();
+        assert!(contains(&std::fs::read(&dst).unwrap(), b"GPS5"));
+    }
+
+    #[test]
+    fn sensor_tracks_and_subtitles() {
+        let t = Tmp::new("sensor");
+        let p = t.file(
+            "a.mov",
+            &with_data_track(b"meta", b"mebx", b"still image time"),
+        );
+        let ex = read(&p).unwrap();
+        let f = get(&ex, "mp4:track3").unwrap();
+        assert_eq!(
+            (f.label.as_str(), f.category),
+            ("Sensor track", Category::Hidden)
+        );
+        let p = t.file("b.mp4", &with_data_track(b"sbtl", b"tx3g", b"\0\x05Hello"));
+        assert!(get(&read(&p).unwrap(), "mp4:track3").is_none());
+    }
+
+    #[test]
+    fn a_track_that_shares_data_is_left_alone() {
+        let t = Tmp::new("shared");
+        let mut b = with_data_track(b"meta", b"gpmd", &gopro_sample());
+        // Damaged tables: the data track points at the picture's data.
+        let stco = |b: &[u8], n: usize| {
+            b.windows(4)
+                .enumerate()
+                .filter(|(_, w)| w == b"stco")
+                .nth(n)
+                .unwrap()
+                .0
+                + 12
+        };
+        let (first, third) = (stco(&b, 0), stco(&b, 2));
+        let v = be32(&b, first);
+        b[third..third + 4].copy_from_slice(&(v - 4).to_be_bytes());
+        let src = t.file("a.mp4", &b);
+        let ex = read(&src).unwrap();
+        assert!(!get(&ex, "mp4:track3").unwrap().removable);
+        assert!(ex.notes[0].contains("cannot remove safely"));
+        let dst = t.0.join("b.mp4");
+        clean(&src, &dst, &CleanOptions::everything()).unwrap();
+        assert_eq!(mdat(&b), mdat(&std::fs::read(&dst).unwrap()));
     }
 
     #[test]

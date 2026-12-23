@@ -65,17 +65,30 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(dir: &Path) -> Settings {
-        std::fs::read_to_string(dir.join("settings.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let path = dir.join("settings.json");
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Settings::default();
+        };
+        // Editors such as Notepad may put a byte-order mark in front.
+        let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+        serde_json::from_slice(json).unwrap_or_else(|_| {
+            // The next save would overwrite it: keep the damaged file for a look.
+            let _ = std::fs::copy(&path, dir.join("settings.damaged.json"));
+            Settings::default()
+        })
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         let tmp = dir.join("settings.json.tmp");
-        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        };
+        write().map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, dir.join("settings.json")).map_err(|e| e.to_string())
     }
 
@@ -146,6 +159,22 @@ mod tests {
         let partial = Settings::load(&dir);
         assert_eq!(partial.theme, ThemeChoice::Dark);
         assert_eq!(partial.suffix, "_clean");
+        // A byte-order mark is not damage.
+        std::fs::write(
+            dir.join("settings.json"),
+            b"\xEF\xBB\xBF{\"theme\":\"Light\"}",
+        )
+        .unwrap();
+        assert_eq!(Settings::load(&dir).theme, ThemeChoice::Light);
+        assert!(!dir.join("settings.damaged.json").exists());
+        // A damaged file is kept aside before the defaults replace it.
+        std::fs::write(dir.join("settings.json"), "{\"theme\":\"Dark\",").unwrap();
+        assert_eq!(Settings::load(&dir), Settings::default());
+        Settings::default().save(&dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("settings.damaged.json")).unwrap(),
+            "{\"theme\":\"Dark\","
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

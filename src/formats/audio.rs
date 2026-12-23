@@ -683,7 +683,8 @@ fn wav_rewrite(src: &Path, dst: &Path, opts: &CleanOptions) -> Result<()> {
         f.seek(SeekFrom::Start(c.start)).map_err(io_err)?;
         if &c.id == b"bext" && c.size <= 1 << 20 {
             let mut buf = vec![0u8; 8 + padded as usize];
-            f.read_exact(&mut buf).map_err(io_err)?;
+            f.read_exact(&mut buf[..8 + c.size as usize])
+                .map_err(io_err)?;
             let body = &mut buf[8..];
             for &(off, len, _, _, cat, _) in BEXT {
                 if opts.removes(cat) {
@@ -699,9 +700,13 @@ fn wav_rewrite(src: &Path, dst: &Path, opts: &CleanOptions) -> Result<()> {
             out.write_all(&buf).map_err(write_err)?;
         } else {
             let copied =
-                std::io::copy(&mut (&mut f).take(8 + padded), &mut out).map_err(write_err)?;
-            if copied != 8 + padded {
+                std::io::copy(&mut (&mut f).take(8 + c.size), &mut out).map_err(write_err)?;
+            if copied != 8 + c.size {
                 return Err("The WAV file is damaged or incomplete.".into());
+            }
+            // Written here because some recorders leave out the last pad byte.
+            if c.size & 1 == 1 {
+                out.write_all(&[0]).map_err(write_err)?;
             }
         }
         total += 8 + padded;
@@ -740,9 +745,19 @@ pub fn read(path: &Path) -> Result<Extract> {
         }
         let (prefix, source) = tag_source(tt);
         for item in tag.items() {
-            let value = item_value(item).trim().to_string();
+            let mut value = item_value(item).trim().to_string();
             if value.is_empty() {
                 continue;
+            }
+            // Number and total are one field ("3/12"), as they are edited.
+            if item.key() == &ItemKey::TrackTotal && tag.get_string(&ItemKey::TrackNumber).is_some()
+            {
+                continue;
+            }
+            if item.key() == &ItemKey::TrackNumber && !value.contains('/') {
+                if let Some(total) = tag.get_string(&ItemKey::TrackTotal) {
+                    value = format!("{value}/{}", total.trim());
+                }
             }
             fields.push(make_field(
                 item_id(tt, item.key()),
@@ -840,7 +855,7 @@ pub fn clean(src: &Path, dst: &Path, opts: &CleanOptions) -> Result<()> {
     if ft == FileType::Wav {
         wav_rewrite(src, dst, opts)?;
     } else {
-        std::fs::copy(src, dst).map_err(|e| format!("Could not write the cleaned copy: {e}"))?;
+        crate::util::copy_writable(src, dst)?;
     }
     if let Some(mut id3) = id3 {
         if opts.is_everything() || ft == FileType::Flac {
@@ -874,7 +889,103 @@ pub fn clean(src: &Path, dst: &Path, opts: &CleanOptions) -> Result<()> {
         }
         save_or_remove(&tag, dst)?;
     }
+    if opts.removes(Category::Software) {
+        blank_vendor(dst)?;
+    }
     Ok(())
+}
+
+/// Overwrites the "vendor" text of Ogg and FLAC comments with spaces: the name
+/// of the encoding program, which lofty always writes back.
+fn blank_vendor(path: &Path) -> Result<()> {
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(io_err)?;
+    let mut read = |at: u64, n: usize| -> Result<Vec<u8>> {
+        let mut b = Vec::new();
+        f.seek(SeekFrom::Start(at)).map_err(io_err)?;
+        (&mut f)
+            .take(n as u64)
+            .read_to_end(&mut b)
+            .map_err(io_err)?;
+        Ok(b)
+    };
+    // The part of `b` from `at` that is the vendor text (length first).
+    let vendor = |b: &[u8], at: usize| -> Option<std::ops::Range<usize>> {
+        let n = u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize;
+        let r = at + 4..(at + 4).checked_add(n)?;
+        (r.end <= b.len()).then_some(r)
+    };
+    let (at, bytes) = match &read(0, 4)?[..] {
+        b"fLaC" => {
+            let mut at = 4;
+            loop {
+                let h = read(at, 4)?;
+                if h.len() < 4 {
+                    return Ok(());
+                }
+                let len = u32::from_be_bytes([0, h[1], h[2], h[3]]) as usize;
+                if h[0] & 0x7F == 4 {
+                    let mut b = read(at + 4, len)?;
+                    if let Some(r) = vendor(&b, 0) {
+                        b[r].fill(b' ');
+                    }
+                    break (at + 4, b);
+                }
+                if h[0] & 0x80 != 0 {
+                    return Ok(());
+                }
+                at += 4 + len as u64;
+            }
+        }
+        b"OggS" => {
+            // The comments start on the second page.
+            let page = |b: &[u8]| -> Option<(usize, usize)> {
+                let n = *b.get(26)? as usize;
+                let body: usize = b.get(27..27 + n)?.iter().map(|&s| s as usize).sum();
+                (b.starts_with(b"OggS")).then_some((27 + n, 27 + n + body))
+            };
+            let Some((_, first)) = page(&read(0, 1 << 16)?) else {
+                return Ok(());
+            };
+            let mut b = read(first as u64, 1 << 16)?;
+            let Some((body, end)) = page(&b).filter(|p| p.1 <= b.len()) else {
+                return Ok(());
+            };
+            b.truncate(end);
+            let start = [&b"\x03vorbis"[..], b"OpusTags"]
+                .iter()
+                .find(|s| b[body..].starts_with(s))
+                .map_or(body, |s| body + s.len());
+            let Some(r) = vendor(&b, start) else {
+                return Ok(());
+            };
+            b[r].fill(b' ');
+            b[22..26].fill(0);
+            let crc = ogg_crc(&b);
+            b[22..26].copy_from_slice(&crc.to_le_bytes());
+            (first as u64, b)
+        }
+        _ => return Ok(()),
+    };
+    f.seek(SeekFrom::Start(at)).map_err(io_err)?;
+    f.write_all(&bytes).map_err(write_err)?;
+    Ok(())
+}
+
+/// The checksum of an Ogg page (its own field being zero).
+fn ogg_crc(page: &[u8]) -> u32 {
+    page.iter().fold(0u32, |crc, &b| {
+        (0..8).fold(crc ^ (b as u32) << 24, |c, _| {
+            if c >> 31 == 1 {
+                (c << 1) ^ 0x04C1_1DB7
+            } else {
+                c << 1
+            }
+        })
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -992,7 +1103,7 @@ pub fn edit(src: &Path, dst: &Path, edits: &[Edit]) -> Result<()> {
     let tagged = open_tagged(src)?;
     let ft = tagged.file_type();
     let id3 = read_id3v2(src, ft);
-    std::fs::copy(src, dst).map_err(|e| format!("Could not write the edited copy: {e}"))?;
+    crate::util::copy_writable(src, dst)?;
     let mut wrote = false;
     if let Some(mut id3) = id3 {
         if ft == FileType::Flac {
@@ -1238,6 +1349,11 @@ fn riff_chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
         v.push(0);
     }
     v
+}
+
+/// A tenth of a second of Opus, encoded by ffmpeg, with invented tags.
+pub fn sample_opus() -> Vec<u8> {
+    include_bytes!("samples/tone.opus").to_vec()
 }
 
 /// A one-second WAV with RIFF INFO, a broadcast `bext` chunk and iXML.
@@ -1596,6 +1712,70 @@ mod tests {
             flac_audio(&std::fs::read(&dst).unwrap()),
             flac_audio(&bytes)
         );
+    }
+
+    #[test]
+    fn ogg_and_opus_from_a_real_encoder() {
+        let t = Tmp::new("ogg");
+        let vorbis = include_bytes!("samples/tone.ogg").to_vec();
+        for (name, bytes) in [("a.opus", sample_opus()), ("a.ogg", vorbis)] {
+            assert_eq!(ogg_pages(&bytes), 0, "{name}: checksum code");
+            let src = t.file(name, &bytes);
+            let ex = read(&src).unwrap();
+            assert!(ex.fields.iter().any(|f| f.value == "Test Artist"));
+            assert!(ex.fields.iter().any(|f| f.category == Category::Software));
+            let dst = t.path(&format!("out-{name}"));
+            for opts in [
+                CleanOptions::everything(),
+                CleanOptions::only(&[Category::Software]),
+            ] {
+                clean(&src, &dst, &opts).unwrap();
+                let out = std::fs::read(&dst).unwrap();
+                assert_eq!(ogg_pages(&out), 0, "{name}: checksums");
+                assert!(!contains(&out, b"Lavc") && !contains(&out, b"Lavf"));
+                let ex = read(&dst).unwrap();
+                let left: Vec<_> = ex
+                    .fields
+                    .iter()
+                    .filter(|f| f.removable && opts.removes(f.category))
+                    .collect();
+                assert!(left.is_empty(), "{name}: {left:?}");
+            }
+        }
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// How many Ogg pages have a wrong checksum.
+    fn ogg_pages(b: &[u8]) -> usize {
+        let (mut at, mut bad) = (0, 0);
+        while at < b.len() {
+            let n = b[at + 26] as usize;
+            let body: usize = b[at + 27..at + 27 + n].iter().map(|&s| s as usize).sum();
+            let mut page = b[at..at + 27 + n + body].to_vec();
+            let crc = u32::from_le_bytes(page[22..26].try_into().unwrap());
+            page[22..26].fill(0);
+            bad += usize::from(ogg_crc(&page) != crc);
+            at += page.len();
+        }
+        bad
+    }
+
+    #[test]
+    fn wav_without_the_last_pad_byte() {
+        let t = Tmp::new("wavpad");
+        let mut b = sample_wav();
+        b.extend(b"odd \x03\0\0\0abc");
+        let n = (b.len() - 8) as u32;
+        b[4..8].copy_from_slice(&n.to_le_bytes());
+        let src = t.file("a.wav", &b);
+        let dst = t.path("b.wav");
+        clean(&src, &dst, &CleanOptions::everything()).unwrap();
+        let out = std::fs::read(&dst).unwrap();
+        assert_eq!(wav_data(&out), wav_data(&b));
+        assert!(out.ends_with(b"abc\0"));
     }
 
     #[test]

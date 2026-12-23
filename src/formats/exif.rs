@@ -18,6 +18,8 @@ pub const APP1_HEADER: &[u8] = b"Exif\0\0";
 
 const SOURCE: &str = "EXIF";
 
+const MAKER_NOTE: u16 = 0x927C;
+
 /// Which directory an entry lives in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IfdKind {
@@ -176,15 +178,23 @@ impl Exif {
     /// Parses an EXIF block (a TIFF structure; a leading `Exif\0\0` is skipped).
     pub fn parse(data: &[u8]) -> Option<Exif> {
         let data = data.strip_prefix(APP1_HEADER).unwrap_or(data);
-        Exif::parse_inner(data, false)
+        Exif::parse_inner(data, None)
     }
 
     /// Parses a whole TIFF file's first IFD (and its Exif / GPS IFDs).
     pub fn parse_tiff(data: &[u8]) -> Option<Exif> {
-        Exif::parse_inner(data, true)
+        Exif::parse_inner(data, Some(0))
     }
 
-    fn parse_inner(data: &[u8], tiff_mode: bool) -> Option<Exif> {
+    /// Parses the page of a TIFF file whose directory is at `at`.
+    pub fn parse_page(data: &[u8], at: u32) -> Option<Exif> {
+        Exif::parse_inner(data, Some(at))
+    }
+
+    /// `page` is `None` for an EXIF block; in a TIFF file it is the offset of
+    /// the page's directory (0: the first one).
+    fn parse_inner(data: &[u8], page: Option<u32>) -> Option<Exif> {
+        let tiff_mode = page.is_some();
         let le = match data.get(0..2)? {
             b"II" => true,
             b"MM" => false,
@@ -199,7 +209,10 @@ impl Exif {
         if r.u16(2)? != 42 {
             return None;
         }
-        let first = r.u32(4)?;
+        let first = match page {
+            Some(at) if at != 0 => at,
+            _ => r.u32(4)?,
+        };
         let (mut ifd0, next) = r.ifd(first)?;
         let mut x = Exif {
             le,
@@ -398,11 +411,40 @@ impl Exif {
     // ----- writing -------------------------------------------------------
 
     /// The block as a TIFF blob (without the `Exif\0\0` prefix).
+    ///
+    /// Camera makers put offsets into the maker note that count from the start
+    /// of the block, so the note stays exactly where it was: in the usual
+    /// order when the rest fits in front of it, else with the rest behind it.
     pub fn to_bytes(&self) -> Vec<u8> {
+        let note = self
+            .find(IfdKind::Exif, MAKER_NOTE)
+            .and_then(|e| Some((e.src?.0 as usize, &e.data)))
+            .filter(|(at, d)| *at >= 8 && at + d.len() <= 0xFFFF);
+        let plain = self.blob(&[]);
+        let Some((at, data)) = note else {
+            return plain;
+        };
+        if plain.get(at..at + data.len()) == Some(&data[..]) {
+            return plain;
+        }
+        let mut lead = vec![0; at - 8];
+        lead.extend(data);
+        let pinned = self.blob(&lead);
+        // (A JPEG segment holds 64 KB.)
+        if pinned.len() > 0xFF00 && plain.len() <= 0xFF00 {
+            plain
+        } else {
+            pinned
+        }
+    }
+
+    /// Header, `lead` (with the maker note at its end, or empty), directories.
+    fn blob(&self, lead: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend(if self.le { b"II*\0" } else { b"MM\0*" });
         out.extend([0; 4]);
-        let at = self.emit(&mut out);
+        out.extend(lead);
+        let at = self.emit_after(&mut out, !lead.is_empty());
         let p = self.put32(at);
         out[4..8].copy_from_slice(&p);
         out
@@ -421,7 +463,12 @@ impl Exif {
 
     /// Writes one IFD at the end of `out` (word aligned); returns its offset,
     /// the value positions of the entries by tag, and the next-IFD position.
-    fn write_ifd(&self, out: &mut Vec<u8>, entries: &[Entry]) -> (u32, Vec<(u16, usize)>, usize) {
+    fn write_ifd(
+        &self,
+        out: &mut Vec<u8>,
+        entries: &[Entry],
+        note_in_place: bool,
+    ) -> (u32, Vec<(u16, usize)>, usize) {
         if out.len() % 2 == 1 {
             out.push(0);
         }
@@ -445,7 +492,20 @@ impl Exif {
         out.extend([0; 4]);
         for (e, (_, pos)) in sorted.iter().zip(&slots) {
             if e.data.len() > 4 {
-                if out.len() % 2 == 1 {
+                // In a TIFF file kept values stay where they are.
+                if let Some((at, _)) = e
+                    .src
+                    .filter(|_| self.tiff_mode || (note_in_place && e.tag == MAKER_NOTE))
+                {
+                    self.patch(out, *pos, at);
+                    continue;
+                }
+                if let Some((at, _)) = e.src.filter(|_| e.tag == MAKER_NOTE) {
+                    if out.len() < at as usize && (at as usize) < 0xFFFF {
+                        out.resize(at as usize, 0);
+                    }
+                }
+                if out.len() % 2 == 1 && e.src.is_none_or(|s| s.0 as usize != out.len()) {
                     out.push(0);
                 }
                 let at = out.len() as u32;
@@ -459,6 +519,11 @@ impl Exif {
     /// Appends all IFDs to `out` (offsets are positions in `out`) and
     /// returns the offset of IFD0.
     pub fn emit(&self, out: &mut Vec<u8>) -> u32 {
+        self.emit_after(out, false)
+    }
+
+    /// `note_in_place`: the maker note is already in `out` at its old place.
+    fn emit_after(&self, out: &mut Vec<u8>, note_in_place: bool) -> u32 {
         let slot = |slots: &[(u16, usize)], tag: u16| {
             slots.iter().find(|s| s.0 == tag).map(|s| s.1).unwrap_or(0)
         };
@@ -470,22 +535,22 @@ impl Exif {
         if !self.gps.is_empty() {
             e0.push(self.long(0x8825, 0));
         }
-        let (ifd0_at, s0, next0) = self.write_ifd(out, &e0);
+        let (ifd0_at, s0, next0) = self.write_ifd(out, &e0, false);
         if !self.exif.is_empty() || !self.interop.is_empty() {
             let mut ex = self.exif.clone();
             ex.retain(|e| e.tag != 0xA005);
             if !self.interop.is_empty() {
                 ex.push(self.long(0xA005, 0));
             }
-            let (at, s1, _) = self.write_ifd(out, &ex);
+            let (at, s1, _) = self.write_ifd(out, &ex, note_in_place);
             self.patch(out, slot(&s0, 0x8769), at);
             if !self.interop.is_empty() {
-                let (io, _, _) = self.write_ifd(out, &self.interop);
+                let (io, _, _) = self.write_ifd(out, &self.interop, false);
                 self.patch(out, slot(&s1, 0xA005), io);
             }
         }
         if !self.gps.is_empty() {
-            let (at, _, _) = self.write_ifd(out, &self.gps);
+            let (at, _, _) = self.write_ifd(out, &self.gps, false);
             self.patch(out, slot(&s0, 0x8825), at);
         }
         if self.tiff_mode {
@@ -498,7 +563,7 @@ impl Exif {
             }
             e1.push(self.long(0x0201, 0));
             e1.push(self.long(0x0202, thumb.len() as u32));
-            let (at, s1, _) = self.write_ifd(out, &e1);
+            let (at, s1, _) = self.write_ifd(out, &e1, false);
             self.patch(out, next0, at);
             if out.len() % 2 == 1 {
                 out.push(0);
@@ -508,6 +573,11 @@ impl Exif {
             self.patch(out, slot(&s1, 0x0201), t);
         }
         ifd0_at
+    }
+
+    /// An Adobe DNG raw photo.
+    pub fn is_dng(&self) -> bool {
+        self.tiff_mode && self.find(IfdKind::Ifd0, 0xC612).is_some()
     }
 
     /// A block holding only the orientation tag, if this one has it.
@@ -542,12 +612,16 @@ impl Exif {
     pub fn strip(&mut self, opts: &CleanOptions) {
         let every = opts.is_everything();
         let tiff = self.tiff_mode;
+        let dng = self.is_dng();
         let keep = |e: &Entry| -> bool {
             match e.tag {
                 0x0112 => !drops_orientation(opts),
                 0x8773 => !drops_icc(opts),
                 0x927C => !(opts.removes(Category::Device) || opts.removes(Category::Hidden)),
-                t if every => tiff && structural(t),
+                // A DNG is unusable without its colour and sensor data, which
+                // new versions of the format add to: there, only what is known
+                // to be personal goes.
+                t if every => tiff && (structural(t) || (dng && spec(t).is_none())),
                 t => match spec(t) {
                     Some(s) => !drops(opts, s.cat),
                     None => true,
@@ -860,7 +934,7 @@ impl Exif {
                 "{} bytes of maker data (may contain the camera serial number)",
                 e.data.len()
             ),
-            0xC4A5 => format!("{} bytes", e.data.len()),
+            0xC4A5 | 0xC634 | 0xC65D | 0xC68C => format!("{} bytes", e.data.len()),
             0x0132 | 0x9003 | 0x9004 => nice_date(&self.text(e)),
             0x829A => match r(0) {
                 Some(t) if t > 0.0 && t < 1.0 => format!("1/{} s", (1.0 / t).round()),
@@ -977,14 +1051,9 @@ impl Exif {
         }
     }
 
-    /// The original byte ranges that a rewrite to `new` leaves unused
+    /// The original byte ranges that a rewrite keeping only `kept` leaves unused
     /// (removed values and the old IFD tables), for zeroing in TIFF files.
-    pub fn freed_ranges(&self, new: &Exif) -> Vec<(u32, u32)> {
-        let kept: HashSet<(u32, u32)> = [&new.ifd0, &new.exif, &new.gps, &new.interop]
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.src)
-            .collect();
+    pub fn freed_ranges(&self, kept: &HashSet<(u32, u32)>) -> Vec<(u32, u32)> {
         let mut out: Vec<(u32, u32)> = [&self.ifd0, &self.exif, &self.gps, &self.interop]
             .into_iter()
             .flatten()
@@ -1178,6 +1247,34 @@ const TAGS: &[Row] = {
         (0xA43B, "Editing program", Software, None, None),
         (0xA43C, "Metadata editing program", Software, None, None),
         (0xC4A5, "Print settings (PrintIM)", Hidden, None, None),
+        // DNG
+        (
+            0xC62F,
+            "Camera serial number (DNG)",
+            Device,
+            Some(Flag::Serial),
+            None,
+        ),
+        (0xC634, "Maker data (DNG)", Hidden, Some(Flag::Serial), None),
+        (0xC65D, "Raw picture id", Hidden, Some(Flag::Serial), None),
+        (
+            0xC68B,
+            "Original file name",
+            Hidden,
+            Some(Flag::Hidden),
+            None,
+        ),
+        (
+            0xC68C,
+            "Embedded original raw file",
+            Hidden,
+            Some(Flag::Hidden),
+            None,
+        ),
+        (0xC716, "Preview program", Software, None, None),
+        (0xC717, "Preview program version", Software, None, None),
+        (0xC71B, "Date of the preview", Dates, None, None),
+        (0xC7A1, "Camera label", Device, Some(Flag::Names), None),
     ]
 };
 
@@ -1207,12 +1304,13 @@ pub fn structural(tag: u16) -> bool {
             | 0x013D..=0x0147
             | 0x014A
             | 0x014C
-            | 0x0150..=0x0153
+            | 0x0150..=0x0159
             | 0x015B
-            | 0x0200..=0x0202
+            | 0x0200..=0x0209
             | 0x0211..=0x0214
             | 0x828D
             | 0x828E
+            | 0xC5F2
     )
 }
 
@@ -1283,6 +1381,37 @@ mod tests {
 
     fn find<'a>(f: &'a [Field], id: &str) -> Option<&'a Field> {
         f.iter().find(|x| x.id == id)
+    }
+
+    #[test]
+    fn maker_note_stays_where_its_offsets_expect_it() {
+        // The sample as a camera would have written it.
+        let first = sample(Some(vec![7; 300])).to_bytes();
+        let x = Exif::parse(&first).unwrap();
+        let (at, len) = x.find(IfdKind::Exif, MAKER_NOTE).unwrap().src.unwrap();
+        let (at, len) = (at as usize, len as usize);
+        let note = |b: &[u8]| {
+            let y = Exif::parse(b).unwrap();
+            let e = y.find(IfdKind::Exif, MAKER_NOTE).unwrap().clone();
+            assert_eq!(b[at..at + len], first[at..at + len]);
+            e.src.unwrap().0 as usize
+        };
+        // Less in front of it ...
+        let mut y = x.clone();
+        y.strip(&CleanOptions::only(&[Category::Location, Category::People]));
+        assert_eq!(note(&y.to_bytes()), at);
+        // ... and more.
+        let mut y = x.clone();
+        y.apply_edits(&[
+            Edit::set(EditKey::Title, &"long title ".repeat(80)),
+            Edit::set(EditKey::Author, "Someone Else"),
+        ])
+        .unwrap();
+        let b = y.to_bytes();
+        assert_eq!(note(&b), at);
+        let z = Exif::parse(&b).unwrap();
+        assert_eq!(z.thumbnail, x.thumbnail);
+        assert_eq!(z.fields().len(), x.fields().len() + 2);
     }
 
     #[test]

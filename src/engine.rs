@@ -5,7 +5,7 @@
 
 use crate::detect::{self, Format};
 use crate::formats;
-use crate::meta::{Category, CleanOptions, Edit, Field, Flag, Meta, Result};
+use crate::meta::{Category, CleanOptions, Edit, EditKey, Field, Flag, Meta, Result};
 use crate::util::{self, DateTime};
 use crate::winmeta::{self, Times};
 use serde::{Deserialize, Serialize};
@@ -74,6 +74,7 @@ pub fn inspect(path: &Path) -> Meta {
 
 /// Files of known types in the given files and folders (folders recursively).
 /// Files named directly are always included, whatever their type.
+/// Paths that do not exist are left out (see [`missing`]).
 pub fn expand(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for p in paths {
@@ -88,6 +89,11 @@ pub fn expand(paths: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+/// The given paths that are neither a file nor a folder.
+pub fn missing(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths.iter().filter(|p| !p.exists()).cloned().collect()
+}
+
 fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
     if depth > 32 {
         return;
@@ -95,15 +101,30 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+    let mut entries: Vec<_> = rd
+        .flatten()
+        .map(|e| (e.path(), e.file_type().is_ok_and(|t| t.is_symlink())))
+        .collect();
     entries.sort();
-    for p in entries {
+    for (p, link) in entries {
         if p.is_dir() {
-            walk(&p, out, depth + 1);
-        } else if detect::known_extension(&p) {
+            // A linked folder (junction) may lead back here, or out of the
+            // chosen folder altogether.
+            if !link {
+                walk(&p, out, depth + 1);
+            }
+        } else if detect::known_extension(&p) && !is_lock_file(&p) {
             out.push(p);
         }
     }
+}
+
+/// Office's `~$name.docx` lock files and our own unfinished temporary files.
+fn is_lock_file(p: &Path) -> bool {
+    p.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy();
+        n.starts_with("~$") || (n.starts_with('~') && n.contains(".metaforge-"))
+    })
 }
 
 /// Where cleaned or edited files go.
@@ -163,7 +184,19 @@ pub fn output_path(src: &Path, output: &Output) -> PathBuf {
                 .extension()
                 .map(|e| format!(".{}", e.to_string_lossy()))
                 .unwrap_or_default();
-            let suffix = if suffix.is_empty() { "_clean" } else { suffix };
+            // Characters a file name cannot have must not become a folder.
+            let suffix: String = suffix
+                .chars()
+                .map(|c| {
+                    if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c < ' '
+                    {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let suffix = if suffix.is_empty() { "_clean" } else { &suffix };
             unique(src.with_file_name(format!("{stem}{suffix}{ext}")))
         }
         Output::Folder(dir) => {
@@ -182,9 +215,10 @@ struct Temp(PathBuf);
 impl Temp {
     fn near(target: &Path) -> Temp {
         let dir = target.parent().map(Path::to_path_buf).unwrap_or_default();
-        let stem = target
+        // Shortened, so a very long name still leaves room for the ending.
+        let stem: String = target
             .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
+            .map(|s| s.to_string_lossy().chars().take(60).collect())
             .unwrap_or_default();
         let ext = target
             .extension()
@@ -200,6 +234,32 @@ impl Temp {
             n += 1;
         }
     }
+}
+
+impl Temp {
+    /// Moves the finished file into place. Its contents are on the disk before
+    /// the name is taken over, so a power cut leaves the old or the new file,
+    /// never an empty one.
+    fn place(&self, target: &Path) -> std::result::Result<(), String> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&self.0)
+            .and_then(|f| f.sync_all())
+            .and_then(|_| std::fs::rename(&self.0, target))
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Replacing a read-only file fails; say so before doing the work.
+fn check_replaceable(src: &Path, output: &Output) -> Result<()> {
+    let read_only = std::fs::metadata(src).is_ok_and(|m| m.permissions().readonly());
+    if *output == Output::Replace && read_only {
+        return Err(
+            "This file is read-only, so it was not changed. Save a copy instead, or untick \"Read-only\" in its Properties."
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 impl Drop for Temp {
@@ -289,6 +349,9 @@ pub fn clean_file(src: &Path, job: &CleanJob) -> CleanResult {
         .into_iter()
         .cloned()
         .collect();
+    if let Err(e) = check_replaceable(src, &job.output) {
+        return CleanResult::failed(src, format, e);
+    }
     let dst = output_path(src, &job.output);
     if let Some(parent) = dst.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
@@ -351,12 +414,7 @@ pub fn clean_file(src: &Path, job: &CleanJob) -> CleanResult {
     let size_after = std::fs::metadata(&temp.0).map(|m| m.len()).unwrap_or(0);
     let flags_after = after.flags();
     // Move into place.
-    let placed = if job.output == Output::Replace {
-        std::fs::rename(&temp.0, src).map_err(|e| e.to_string())
-    } else {
-        std::fs::rename(&temp.0, &dst).map_err(|e| e.to_string())
-    };
-    if let Err(e) = placed {
+    if let Err(e) = temp.place(&dst) {
         return CleanResult::failed(src, format, format!("Could not save the cleaned file: {e}"));
     }
     CleanResult {
@@ -437,7 +495,11 @@ pub fn edit_file(
     if edits.is_empty() {
         return Ok(src.to_path_buf());
     }
+    check_replaceable(src, output)?;
     let dst = output_path(src, output);
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
     let temp = Temp::near(&dst);
     match std::panic::catch_unwind(|| formats::edit(format, src, &temp.0, edits)) {
         Ok(r) => r?,
@@ -449,6 +511,21 @@ pub fn edit_file(
         return Err(format!(
             "The edited file could not be read back ({e}); the original was not changed."
         ));
+    }
+    for e in edits {
+        let present = match e.key {
+            EditKey::Gps => after.gps.is_some(),
+            key => after
+                .fields
+                .iter()
+                .any(|f| f.edit == Some(key) && !f.value.trim().is_empty()),
+        };
+        if e.value.is_some() && !present {
+            return Err(format!(
+                "\"{}\" could not be saved in this file; the original was not changed.",
+                e.key.label(format.kind())
+            ));
+        }
     }
     let _ = winmeta::delete_all_streams(&temp.0);
     winmeta::copy_streams(src, &temp.0);
@@ -463,13 +540,9 @@ pub fn edit_file(
             );
         }
     }
-    let target = if *output == Output::Replace {
-        src
-    } else {
-        &dst
-    };
-    std::fs::rename(&temp.0, target).map_err(|e| format!("Could not save the edited file: {e}"))?;
-    Ok(target.to_path_buf())
+    temp.place(&dst)
+        .map_err(|e| format!("Could not save the edited file: {e}"))?;
+    Ok(dst)
 }
 
 /// Sets file timestamps from `YYYY-MM-DD HH:MM:SS` local text; `None` leaves one as it is.
@@ -483,7 +556,8 @@ pub fn set_file_dates(
         match s.map(str::trim).filter(|s| !s.is_empty()) {
             None => Ok(None),
             Some(t) => DateTime::parse(t)
-                .map(|d| Some(util::from_local(d)))
+                .and_then(util::from_local)
+                .map(Some)
                 .ok_or_else(|| format!("\"{t}\" is not a date (use YYYY-MM-DD HH:MM:SS).")),
         }
     };
@@ -538,6 +612,11 @@ fn field_value<'a>(meta: &'a Meta, labels: &[&str]) -> Option<&'a str> {
             .find(|f| f.label.eq_ignore_ascii_case(l) && !f.value.trim().is_empty())
             .map(|f| f.value.trim())
     })
+}
+
+/// Whether two paths name the same file on Windows (capitals do not matter).
+fn same_path(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
 /// Plans renames from a pattern such as `{date}_{time}` (the extension is kept).
@@ -600,7 +679,8 @@ pub fn rename_plan(metas: &[Meta], pattern: &str) -> Vec<Rename> {
         if problem.is_none() && to != m.path {
             // Avoid clashes with existing files and with other planned names.
             let mut n = 2;
-            while (to.exists() && to != m.path)
+            // (The same name in other capitals is this very file.)
+            while (to.exists() && !same_path(&to, &m.path))
                 || taken_names.contains(&to.to_string_lossy().to_lowercase())
             {
                 to = dir.join(format!("{name} ({n}){ext}"));
@@ -630,7 +710,7 @@ pub fn apply_renames(plan: &[Rename]) -> Vec<(PathBuf, String)> {
         if r.problem.is_some() || r.from == r.to {
             continue;
         }
-        if r.to.exists() {
+        if r.to.exists() && !same_path(&r.from, &r.to) {
             failed.push((
                 r.from.clone(),
                 "A file with that name already exists".into(),
@@ -892,6 +972,140 @@ mod tests {
             .unwrap()
             .flatten()
             .all(|e| !e.file_name().to_string_lossy().contains(".metaforge-")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_crashing_parser_only_fails_its_file() {
+        // catch_unwind in this module does nothing with panic = "abort".
+        assert!(!include_str!("../Cargo.toml")
+            .lines()
+            .any(|l| !l.trim_start().starts_with('#') && l.contains("abort")));
+    }
+
+    #[test]
+    fn folder_walk_skips_links_and_lock_files() {
+        let dir = temp_dir("walk");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for n in [
+            "a.jpg",
+            "~$plan.docx",
+            "~a.jpg.metaforge-12-0.jpg",
+            "sub\\b.png",
+        ] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        // A junction back to the top (made in the temporary folder only).
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(dir.join("sub").join("loop"))
+            .arg(&dir)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(ok, "the junction could not be made");
+        let names: Vec<String> = expand(std::slice::from_ref(&dir))
+            .iter()
+            .map(|p| p.strip_prefix(&dir).unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["a.jpg", "sub\\b.png"]);
+        std::fs::remove_dir(dir.join("sub").join("loop")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suffix_cannot_leave_the_folder() {
+        let p = output_path(
+            Path::new("C:\\x-mf\\a.jpg"),
+            &Output::Suffix("/../b".into()),
+        );
+        assert_eq!(p, PathBuf::from("C:\\x-mf\\a_.._b.jpg"));
+    }
+
+    #[test]
+    fn read_only_originals() {
+        let dir = temp_dir("readonly");
+        for (name, bytes) in crate::selftest::samples() {
+            let src = dir.join(name);
+            std::fs::write(&src, &bytes).unwrap();
+            let mut perm = std::fs::metadata(&src).unwrap().permissions();
+            perm.set_readonly(true);
+            std::fs::set_permissions(&src, perm.clone()).unwrap();
+            let mut job = CleanJob {
+                opts: CleanOptions::everything(),
+                output: Output::Suffix("_clean".into()),
+                keep_file_dates: true,
+            };
+            let r = clean_file(&src, &job);
+            assert!(r.ok(), "{name}: {r:?}");
+            job.output = Output::Replace;
+            let r = clean_file(&src, &job);
+            assert!(r.error.unwrap().contains("read-only"), "{name}");
+            assert_eq!(std::fs::read(&src).unwrap(), bytes);
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(false);
+            std::fs::set_permissions(&src, perm).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_editable_field_of_every_format_can_be_set_and_cleared() {
+        let dir = temp_dir("editall");
+        let mut problems = Vec::new();
+        for (name, bytes) in crate::selftest::samples() {
+            let src = dir.join(name);
+            std::fs::write(&src, &bytes).unwrap();
+            for key in inspect(&src).editable {
+                let value = match key {
+                    EditKey::DateTaken => "2021-03-04 05:06:07",
+                    EditKey::Gps => "-33.8568, 151.2153",
+                    EditKey::Year => "1999",
+                    EditKey::Track => "3/12",
+                    _ => "Ünï کورد \"<&>\"",
+                };
+                let out = Output::Folder(dir.join("out"));
+                match edit_file(&src, &[Edit::set(key, value)], &out, true) {
+                    Err(e) => problems.push(format!("{name} {key:?}: {e}")),
+                    Ok(p) => {
+                        let m = inspect(&p);
+                        let got = crate::ui::dialogs::current_value(&m, key);
+                        if key != EditKey::Gps && got != value {
+                            problems.push(format!("{name} {key:?}: {got:?}"));
+                        }
+                        if let (EditKey::Gps, Some(g)) = (key, m.gps) {
+                            if (g.lat + 33.8568).abs() > 1e-4 || (g.lon - 151.2153).abs() > 1e-4 {
+                                problems.push(format!("{name}: {g:?}"));
+                            }
+                        }
+                        match edit_file(&p, &[Edit::clear(key)], &Output::Replace, true) {
+                            Err(e) => problems.push(format!("{name} clear {key:?}: {e}")),
+                            Ok(p) => {
+                                let got = crate::ui::dialogs::current_value(&inspect(&p), key);
+                                if !got.is_empty() {
+                                    problems.push(format!("{name} still has {key:?}: {got:?}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renaming_only_the_capitals() {
+        let dir = temp_dir("capitals");
+        let src = dir.join("PHOTO.jpg");
+        std::fs::write(&src, b"x").unwrap();
+        let mut m = fake("x", None, "");
+        m.path = src;
+        let plan = rename_plan(&[m], "photo");
+        assert_eq!(plan[0].to.file_name().unwrap(), "photo.jpg");
+        assert!(apply_renames(&plan).is_empty());
+        let name = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+        assert_eq!(name.file_name(), "photo.jpg");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

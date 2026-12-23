@@ -7,6 +7,7 @@
 //! parts that hold metadata and keeps the package consistent: a dropped part
 //! loses its relationships and content-type entry too.
 
+use super::embedded;
 use super::xmlutil::{self, anonymize_path, collect, esc, transform, user_in_path, Act, El};
 use super::zipx::{self, Entry, Zip};
 use crate::meta::{Category, CleanOptions, Edit, EditKey, Extract, Field, Flag, Result};
@@ -16,6 +17,8 @@ use std::path::Path;
 
 /// The neutral name cleaning puts where a person's name was.
 pub const NEUTRAL: &str = "Author";
+/// Written where a date is required but must not say anything.
+const NEUTRAL_DATE: &str = "1970-01-01";
 
 const SRC_CORE: &str = "Office properties";
 const SRC_CUSTOM: &str = "Custom properties";
@@ -197,6 +200,17 @@ fn is_word_story(name: &str) -> bool {
         .contains(&file)
             || file.starts_with("header")
             || file.starts_with("footer"))
+}
+
+fn is_pivot_cache(name: &str) -> bool {
+    name.starts_with("xl/pivotCache/pivotCacheDefinition") && name.ends_with(".xml")
+}
+
+/// An Excel day number (days since 1899-12-30) as text.
+fn excel_date(v: &str) -> Option<String> {
+    let days: f64 = v.trim().parse().ok()?;
+    (days > 1.0 && days < 2_958_466.0)
+        .then(|| DateTime::from_unix(((days - 25569.0) * 86400.0).round() as i64).text())
 }
 
 fn is_xl_comments(name: &str) -> bool {
@@ -566,6 +580,7 @@ pub fn read(path: &Path) -> Result<Extract> {
     let mut changes = 0usize;
     let mut change_authors: Vec<String> = Vec::new();
     let mut dates: Vec<String> = Vec::new();
+    let mut refreshers: Vec<String> = Vec::new();
     for name in &names {
         let interesting = is_word_story(name)
             || name == "word/people.xml"
@@ -573,6 +588,8 @@ pub fn read(path: &Path) -> Result<Extract> {
             || is_xl_comments(name)
             || in_dir_xml(name, "xl/threadedComments/")
             || in_dir_xml(name, "xl/persons/")
+            || is_pivot_cache(name)
+            || name == "xl/workbook.xml"
             || name == "ppt/commentAuthors.xml"
             || name == "ppt/authors.xml"
             || in_dir_xml(name, "ppt/comments/");
@@ -604,6 +621,20 @@ pub fn read(path: &Path) -> Result<Extract> {
                     }
                 }
                 n if n.starts_with("xl/") => match local {
+                    // Who last refreshed a pivot table, and when.
+                    "pivotCacheDefinition" => {
+                        refreshers.extend(el.attr("refreshedBy").map(String::from));
+                        dates.extend(
+                            el.attr("refreshedDate")
+                                .and_then(excel_date)
+                                .or(el.attr("refreshedDateIso").map(date_text)),
+                        );
+                    }
+                    "fileSharing" => {
+                        refreshers.extend(el.attr("userName").map(String::from));
+                    }
+                    // (Counted by the classic comment kept beside each.)
+                    "threadedComment" => dates.extend(el.attr("dT").map(date_text)),
                     "author" if el.inside("authors") => authors.push(el.text.clone()),
                     "comment" => comments += 1,
                     "person" => {
@@ -618,7 +649,11 @@ pub fn read(path: &Path) -> Result<Extract> {
                         initials.extend(el.attr("initials").map(String::from));
                         accounts.extend(el.attr("userId").map(String::from));
                     }
-                    "cm" => comments += 1,
+                    "cm" => {
+                        comments += 1;
+                        dates.extend(el.attr("dt").or(el.attr("created")).map(date_text));
+                    }
+                    "reply" => dates.extend(el.attr("created").map(date_text)),
                     _ => {}
                 },
             }
@@ -631,6 +666,19 @@ pub fn read(path: &Path) -> Result<Extract> {
                 "ooxml:comments:authors",
                 "Comment authors",
                 authors.join("; "),
+                People,
+                SRC_DOC,
+            )
+            .flag(Flag::Names),
+        );
+    }
+    let refreshers = names_of(&refreshers);
+    if !refreshers.is_empty() {
+        r.push(
+            field(
+                "ooxml:workbook:users",
+                "Users saved in the workbook",
+                refreshers.join("; "),
                 People,
                 SRC_DOC,
             )
@@ -676,6 +724,7 @@ pub fn read(path: &Path) -> Result<Extract> {
             .flag(Flag::Names),
         );
     }
+    dates.retain(|d| !d.is_empty() && !d.starts_with(NEUTRAL_DATE));
     if !dates.is_empty() {
         dates.sort();
         let span = if dates.len() == 1 || dates[0] == dates[dates.len() - 1] {
@@ -977,6 +1026,13 @@ pub fn read(path: &Path) -> Result<Extract> {
             plural(embedded, "embedded file is", "embedded files are")
         ));
     }
+    let mut pictures = embedded::Pictures::default();
+    for name in names.iter().filter(|n| embedded::is_picture(n)) {
+        if let Ok(Some(b)) = z.read(name) {
+            pictures.add(name, &b);
+        }
+    }
+    pictures.finish("ooxml", r.x);
     if names.iter().any(|n| n.ends_with("vbaProject.bin")) {
         r.x.notes
             .push("The file contains macros (program code).".into());
@@ -1151,9 +1207,12 @@ pub fn clean(src: &Path, dst: &Path, opts: &CleanOptions) -> Result<()> {
             || (doc == Doc::Excel
                 && (is_xl_comments(name)
                     || in_dir_xml(name, "xl/persons/")
+                    || in_dir_xml(name, "xl/threadedComments/")
+                    || is_pivot_cache(name)
                     || name == "xl/workbook.xml"))
             || (doc == Doc::PowerPoint
-                && matches!(name.as_str(), "ppt/commentAuthors.xml" | "ppt/authors.xml"))
+                && (matches!(name.as_str(), "ppt/commentAuthors.xml" | "ppt/authors.xml")
+                    || in_dir_xml(name, "ppt/comments/")))
             || !ids.is_empty();
         if !wanted {
             continue;
@@ -1164,7 +1223,37 @@ pub fn clean(src: &Path, dst: &Path, opts: &CleanOptions) -> Result<()> {
             plan.insert(name.clone(), Entry::Replace(out.into_bytes()));
         }
     }
+    for name in names.iter().filter(|n| embedded::is_picture(n)) {
+        if let Some(b) = z.read(name)?.and_then(|b| embedded::clean(&b, opts)) {
+            plan.entry(name.clone()).or_insert(Entry::Replace(b));
+        }
+    }
     zipx::rewrite(src, dst, plan, Vec::new(), opts.removes(Dates))
+}
+
+/// Drops the attributes whose flag is set.
+fn attrs_without(el: &El, drop: &[(&str, bool)]) -> Act {
+    let changes: Vec<(String, Option<String>)> = drop
+        .iter()
+        .filter(|(k, on)| *on && el.attr(k).is_some())
+        .map(|(k, _)| (k.to_string(), None))
+        .collect();
+    if changes.is_empty() {
+        Act::Keep
+    } else {
+        Act::Attrs(changes)
+    }
+}
+
+fn neutral_date(el: &El, key: &str, opts: &CleanOptions) -> Act {
+    if opts.removes(Dates) && el.attr(key).is_some() {
+        Act::Attrs(vec![(
+            key.into(),
+            Some(format!("{NEUTRAL_DATE}T00:00:00.00")),
+        )])
+    } else {
+        Act::Keep
+    }
 }
 
 fn clean_part(
@@ -1263,7 +1352,25 @@ fn clean_part(
                     ]),
                     _ => Act::Keep,
                 },
+                n if is_pivot_cache(n) => match local {
+                    "pivotCacheDefinition" => attrs_without(
+                        el,
+                        &[
+                            ("refreshedBy", people),
+                            ("refreshedDate", opts.removes(Dates)),
+                            ("refreshedDateIso", opts.removes(Dates)),
+                        ],
+                    ),
+                    _ => Act::Keep,
+                },
+                // The dates of these comments are required: neutral ones.
+                n if n.starts_with("xl/threadedComments/") => neutral_date(el, "dT", opts),
+                n if n.starts_with("ppt/comments/") => match el.attr("created") {
+                    Some(_) => neutral_date(el, "created", opts),
+                    None => attrs_without(el, &[("dt", opts.removes(Dates))]),
+                },
                 "xl/workbook.xml" => match local {
+                    "fileSharing" => attrs_without(el, &[("userName", people)]),
                     "absPath" if opts.removes(Hidden) => Act::Drop,
                     "absPath" if people => match el.attr("url") {
                         Some(u) if user_in_path(u).is_some() => {
@@ -1984,6 +2091,130 @@ mod tests {
         let mut z = Zip::open(&out).unwrap();
         let comments = z.text("word/comments.xml").unwrap().unwrap();
         assert!(comments.contains("w:author=\"Author\"") && comments.contains("Please check"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `sample` with more entries.
+    fn with_parts(
+        dir: &Path,
+        name: &str,
+        sample: &[u8],
+        add: &[(&str, &[u8])],
+    ) -> std::path::PathBuf {
+        let base = write(dir, "base", sample);
+        let out = dir.join(name);
+        let add = add
+            .iter()
+            .map(|(n, b)| (n.to_string(), b.to_vec()))
+            .collect();
+        zipx::rewrite(&base, &out, HashMap::new(), add, false).unwrap();
+        out
+    }
+
+    #[test]
+    fn pictures_in_documents_are_cleaned() {
+        use crate::formats::imgutil::sample_values as s;
+        let dir = temp_dir("media");
+        let jpg = crate::formats::jpeg::sample();
+        let png = crate::formats::png::sample();
+        let parts: [(&str, &[u8]); 3] = [
+            ("word/media/image1.jpeg", &jpg),
+            ("word/media/image2.PNG", &png),
+            ("word/media/image3.jpg", b"not a picture"),
+        ];
+        let doc = with_parts(&dir, "a.docx", &sample(), &parts);
+        let x = read(&doc).unwrap();
+        let place = get(&x, "ooxml:pictures:location").unwrap();
+        assert_eq!(place.flag, Some(Flag::Location));
+        assert!(
+            place.value.contains("36.190100, 44.009100 [image1.jpeg]"),
+            "{place:?}"
+        );
+        assert_eq!(
+            get(&x, "ooxml:pictures:people").unwrap().flag,
+            Some(Flag::Names)
+        );
+        let out = dir.join("b.docx");
+        for opts in [
+            CleanOptions::everything(),
+            CleanOptions::only(&[Category::Location, Category::People]),
+        ] {
+            clean(&doc, &out, &opts).unwrap();
+            let y = read(&out).unwrap();
+            assert_invariant(&y, &opts);
+            assert!(get(&y, "ooxml:pictures:location").is_none());
+            let mut z = Zip::open(&out).unwrap();
+            let j = z.read("word/media/image1.jpeg").unwrap().unwrap();
+            let shown = |b: &[u8]| image::load_from_memory(b).unwrap().to_rgb8();
+            assert_eq!(shown(&j), shown(&jpg));
+            assert!(!j
+                .windows(s::ARTIST.len())
+                .any(|w| w == s::ARTIST.as_bytes()));
+            // The orientation stays even when asked to go: Word shows it.
+            let mut o = opts;
+            o.keep_orientation = false;
+            let k = embedded::clean(&jpg, &o).unwrap();
+            assert!(crate::formats::jpeg::extract_bytes(&k)
+                .unwrap()
+                .fields
+                .iter()
+                .any(|f| f.id == "exif:0x0112"));
+            assert_eq!(
+                z.read("word/media/image3.jpg").unwrap().unwrap(),
+                b"not a picture"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pivot_tables_sharing_and_comment_dates() {
+        let dir = temp_dir("pivot");
+        let xl = with_parts(
+            &dir,
+            "a.xlsx",
+            &sample_xlsx(),
+            &[
+                (
+                    "xl/pivotCache/pivotCacheDefinition1.xml",
+                    b"<pivotCacheDefinition xmlns=\"s\" refreshedBy=\"Pivot Person\" refreshedDate=\"45413.5\" recordCount=\"3\"/>",
+                ),
+                (
+                    "xl/threadedComments/threadedComment1.xml",
+                    b"<ThreadedComments xmlns=\"s\"><threadedComment ref=\"A1\" dT=\"2024-06-07T08:09:10.11\" id=\"{1}\"><text>Hi</text></threadedComment></ThreadedComments>",
+                ),
+            ],
+        );
+        let x = read(&xl).unwrap();
+        assert_eq!(
+            value(&x, "ooxml:workbook:users").as_deref(),
+            Some("Pivot Person")
+        );
+        assert_eq!(
+            value(&x, "ooxml:changes:dates").as_deref(),
+            Some("2024-05-01 12:00:00 to 2024-06-07 08:09:10")
+        );
+        let out = dir.join("b.xlsx");
+        clean(&xl, &out, &CleanOptions::everything()).unwrap();
+        let y = read(&out).unwrap();
+        assert_invariant(&y, &CleanOptions::everything());
+        let mut z = Zip::open(&out).unwrap();
+        let pivot = z.text("xl/pivotCache/pivotCacheDefinition1.xml").unwrap();
+        assert_eq!(
+            pivot.as_deref(),
+            Some("<pivotCacheDefinition xmlns=\"s\" recordCount=\"3\"/>")
+        );
+        let t = z.text("xl/threadedComments/threadedComment1.xml").unwrap();
+        assert!(t.unwrap().contains("dT=\"1970-01-01T00:00:00.00\""));
+
+        let pp = write(&dir, "a.pptx", &sample_pptx());
+        assert_eq!(
+            value(&read(&pp).unwrap(), "ooxml:changes:dates").as_deref(),
+            Some("2024-05-02 10:00:00")
+        );
+        let out = dir.join("b.pptx");
+        clean(&pp, &out, &CleanOptions::only(&[Dates])).unwrap();
+        assert!(get(&read(&out).unwrap(), "ooxml:changes:dates").is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

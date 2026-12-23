@@ -11,6 +11,11 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("Could not read the file: {e}"))
 }
 
+/// What a clean or edit of a file that ends too early says: writing it back
+/// would lose the picture data after the break.
+pub const CUT_SHORT: &str =
+    "The file is damaged or cut short, so it was not changed: part of the picture would be lost.";
+
 /// Writes a whole file, with a plain-language error.
 pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| format!("Could not write the file: {e}"))
@@ -253,6 +258,22 @@ pub mod testkit {
                         _ => assert_eq!(f.value, w, "{f:?}"),
                     }
                 }
+            }
+        }
+    }
+
+    /// A file cut off in the middle is refused, not written back shorter.
+    pub fn cut_short(tag: &str, sample: &[u8], ext: &str, clean: CleanFn, edit: EditFn) {
+        let t = Tmp::new(tag);
+        for len in [sample.len() - 3, sample.len() - 20, sample.len() / 2] {
+            let src = t.file(&format!("in.{ext}"), &sample[..len]);
+            let dst = t.path("out");
+            for r in [
+                clean(&src, &dst, &CleanOptions::everything()),
+                edit(&src, &dst, &[Edit::set(EditKey::Title, "x")]),
+            ] {
+                assert_eq!(r.unwrap_err(), super::CUT_SHORT, "{len} bytes");
+                assert!(!dst.exists());
             }
         }
     }

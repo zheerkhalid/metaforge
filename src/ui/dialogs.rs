@@ -459,7 +459,9 @@ impl App {
                             meta: engine::inspect(&m.path),
                         });
                     }
-                    send(Msg::Toast(format!("Dates set for {ok} file(s)."), false));
+                    if ok > 0 {
+                        send(Msg::Toast(format!("Dates set for {ok} file(s)."), false));
+                    }
                     send(Msg::BatchDone {
                         paths: Vec::new(),
                         clean: false,
@@ -490,18 +492,31 @@ impl App {
                             (!t.is_empty()).then_some(t)
                         };
                         let (c, m, a) = (opt(&c), opt(&m), opt(&a));
+                        let mut ok = 0;
                         for p in &paths {
-                            if let Err(e) =
-                                engine::set_file_dates(p, c.as_deref(), m.as_deref(), a.as_deref())
-                            {
-                                send(Msg::Toast(e, true));
+                            match engine::set_file_dates(
+                                p,
+                                c.as_deref(),
+                                m.as_deref(),
+                                a.as_deref(),
+                            ) {
+                                Ok(()) => ok += 1,
+                                Err(e) => send(Msg::Toast(
+                                    format!(
+                                        "{}: {e}",
+                                        p.file_name().unwrap_or_default().to_string_lossy()
+                                    ),
+                                    true,
+                                )),
                             }
                             send(Msg::Replaced {
                                 old: p.clone(),
                                 meta: engine::inspect(p),
                             });
                         }
-                        send(Msg::Toast("File dates saved.".into(), false));
+                        if ok > 0 {
+                            send(Msg::Toast(format!("Dates set for {ok} file(s)."), false));
+                        }
                         send(Msg::BatchDone {
                             paths: Vec::new(),
                             clean: false,

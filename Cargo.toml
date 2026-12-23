@@ -1,6 +1,6 @@
 [package]
 name = "metaforge"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.89"
 description = "See and remove hidden information in files (photo locations, author names, device serials) before you share them"
@@ -63,7 +63,8 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
-panic = "abort"
+# Never `panic = "abort"`: a damaged file that trips a parser must only fail that
+# file (engine.rs catches it), not close the window in the middle of a batch.
 
 [profile.dev]
 opt-level = 1

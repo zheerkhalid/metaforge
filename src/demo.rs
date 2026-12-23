@@ -458,6 +458,14 @@ pub fn files() -> Vec<Meta> {
                 Flag::Comments,
             ),
             fl(
+                "ooxml:pictures:location",
+                "Pictures: where it was taken",
+                "GPS position = 38.713900, -9.139400 [image2.jpeg]",
+                Location,
+                "Pictures in the document",
+                Flag::Location,
+            ),
+            fl(
                 "ooxml:revisions",
                 "Tracked changes",
                 "14 insertions and 6 deletions by 2 people",
@@ -781,8 +789,15 @@ pub fn files() -> Vec<Meta> {
                 Location,
                 "QuickTime user data",
                 Flag::Location,
-            )
-            .edit(EditKey::Gps),
+            ),
+            fl(
+                "mp4:track3",
+                "GPS track",
+                "Positions along the whole video, first 38.713900, -9.139400",
+                Location,
+                "Data track",
+                Flag::Location,
+            ),
             f(
                 "mp4:mdta:make",
                 "Phone maker",
@@ -824,7 +839,7 @@ pub fn files() -> Vec<Meta> {
         notes: vec![],
         gps: Some((38.7139, -9.1394)),
         taken: Some("2025-07-16 20:15:33"),
-        editable: vec![EditKey::Title, EditKey::DateTaken, EditKey::Gps],
+        editable: vec![EditKey::Title, EditKey::DateTaken],
         times: [
             "2025-07-16 20:15:33",
             "2025-07-16 20:16:20",

@@ -16,7 +16,7 @@ use windows::Win32::System::Console::{
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY, SW_SHOWNORMAL};
 
 /// NUL-terminated UTF-16 copy of a string.
 pub fn wide(s: &str) -> Vec<u16> {
@@ -93,6 +93,15 @@ pub fn open(target: &str) -> Result<(), String> {
 /// Shows a file selected in an Explorer window.
 pub fn show_in_explorer(path: &Path) -> Result<(), String> {
     shell_open("explorer.exe", &format!("/select,\"{}\"", path.display()))
+}
+
+/// Lets the MetaForge window that is already open come to the front when
+/// this copy (which the user just started) hands over to it.
+pub fn allow_foreground() {
+    // SAFETY: a plain call with a constant.
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
 }
 
 /// Holds the named mutex that marks the running window.

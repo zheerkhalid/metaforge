@@ -103,6 +103,14 @@ fn is_unknown(c: &Chunk) -> bool {
     !IMAGE.contains(&&c.id) && !matches!(&c.id, b"EXIF" | b"XMP " | b"ICCP")
 }
 
+/// The chunks of a file that can be written back without loss.
+fn parse_whole(b: &[u8]) -> Result<Vec<Chunk>> {
+    match parse(b)? {
+        (chunks, true) => Ok(chunks),
+        _ => Err(imgutil::CUT_SHORT.into()),
+    }
+}
+
 fn extract(chunks: &[Chunk], complete: bool) -> Extract {
     let mut ex = Extract {
         editable: vec![
@@ -215,7 +223,7 @@ fn clean_chunks(chunks: &[Chunk], opts: &CleanOptions) -> Vec<Chunk> {
 
 pub fn clean(src: &Path, dst: &Path, opts: &CleanOptions) -> Result<()> {
     let b = read_file(src)?;
-    let (chunks, _) = parse(&b)?;
+    let chunks = parse_whole(&b)?;
     write_file(dst, &write(&clean_chunks(&chunks, opts)))
 }
 
@@ -250,7 +258,7 @@ fn edit_chunks(mut chunks: Vec<Chunk>, edits: &[Edit]) -> Result<Vec<Chunk>> {
 
 pub fn edit(src: &Path, dst: &Path, edits: &[Edit]) -> Result<()> {
     let b = read_file(src)?;
-    let (chunks, _) = parse(&b)?;
+    let chunks = parse_whole(&b)?;
     write_file(dst, &write(&edit_chunks(chunks, edits)?))
 }
 
@@ -371,6 +379,11 @@ mod tests {
             value(&read(&dst).unwrap(), "exif:0x013B"),
             Some("Test Author")
         );
+    }
+
+    #[test]
+    fn cut_short_files_are_not_rewritten() {
+        cut_short("webp-cut", &sample(), "webp", clean, edit);
     }
 
     #[test]

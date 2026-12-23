@@ -433,14 +433,84 @@ fn extract(j: &Jpeg) -> Extract {
             )
             .flag(Flag::Hidden),
         );
+        let extras = extra_pictures(&j.trailer);
+        for (n, &(a, z)) in extras.iter().enumerate() {
+            let Ok(x) = parse(&j.trailer[a..z]) else {
+                continue;
+            };
+            for mut fl in extract(&x).fields {
+                // (Hidden content goes together with the picture itself.)
+                if !fl.removable || matches!(fl.category, Category::Technical | Category::Hidden) {
+                    continue;
+                }
+                fl.id = format!("jpeg:extra{}:{}", n + 1, fl.id);
+                fl.label = if extras.len() == 1 {
+                    format!("{} (extra picture)", fl.label)
+                } else {
+                    format!("{} (extra picture {})", fl.label, n + 1)
+                };
+                fl.edit = None;
+                f.push(fl);
+            }
+        }
     }
     finish(&mut ex);
     ex
 }
 
 pub fn read(path: &Path) -> Result<Extract> {
-    let b = read_file(path)?;
-    Ok(extract(&parse(&b)?))
+    extract_bytes(&read_file(path)?)
+}
+
+pub fn extract_bytes(b: &[u8]) -> Result<Extract> {
+    Ok(extract(&parse(b)?))
+}
+
+/// Whole JPEG pictures stored after the main one (portrait and HDR extras,
+/// previews): their positions in `trailer`. Each can have its own EXIF block.
+fn extra_pictures(trailer: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut p = 0;
+    while let Some(i) = trailer[p..]
+        .windows(3)
+        .position(|w| w == [0xFF, 0xD8, 0xFF])
+    {
+        let at = p + i;
+        p = at + 3;
+        if let Ok(j) = parse(&trailer[at..]) {
+            let ended = trailer[at..at + j.trailer_at].ends_with(&[0xFF, 0xD9]);
+            if ended && sof_dims(&j).is_some() {
+                out.push((at, at + j.trailer_at));
+                p = at + j.trailer_at;
+            }
+        }
+    }
+    out
+}
+
+/// `trailer` with the extra pictures cleaned. Other parts of the file find
+/// them by position, so every byte keeps its place: what becomes free is
+/// filled with zeros behind the picture's end marker.
+fn clean_trailer(trailer: &[u8], opts: &CleanOptions) -> Vec<u8> {
+    let mut out = trailer.to_vec();
+    for (a, z) in extra_pictures(trailer) {
+        let Ok(mut j) = parse(&trailer[a..z]) else {
+            continue;
+        };
+        j.trailer.clear();
+        if !touches(&extract(&j).fields, opts) {
+            continue;
+        }
+        let mut new = clean_jpeg(&j, opts);
+        if new.len() > z - a {
+            new = clean_jpeg(&j, &CleanOptions::everything());
+        }
+        if new.len() <= z - a {
+            out[a..z].fill(0);
+            out[a..a + new.len()].copy_from_slice(&new);
+        }
+    }
+    out
 }
 
 /// Does `opts` remove anything among these fields?
@@ -492,13 +562,19 @@ fn clean_jpeg(j: &Jpeg, opts: &CleanOptions) -> Vec<u8> {
     if !main_xmp_kept {
         out.pieces.retain(|p| !matches!(p, Piece::Seg { marker, data, .. } if kind(*marker, data) == Kind::ExtXmp));
     }
-    out.write(!drops(opts, Category::Hidden))
+    let keep_trailer = !drops(opts, Category::Hidden);
+    if keep_trailer {
+        out.trailer = clean_trailer(&j.trailer, opts);
+    }
+    out.write(keep_trailer)
 }
 
 pub fn clean(src: &Path, dst: &Path, opts: &CleanOptions) -> Result<()> {
-    let b = read_file(src)?;
-    let j = parse(&b)?;
-    write_file(dst, &clean_jpeg(&j, opts))
+    write_file(dst, &clean_bytes(&read_file(src)?, opts)?)
+}
+
+pub fn clean_bytes(b: &[u8], opts: &CleanOptions) -> Result<Vec<u8>> {
+    Ok(clean_jpeg(&parse(b)?, opts))
 }
 
 fn seg(marker: u8, data: Vec<u8>) -> Result<Piece> {
@@ -804,6 +880,42 @@ mod tests {
         let new_rel = imgutil::le32(d, 4 + 0x1A + 16 + 8).unwrap() as usize;
         let mp_new = out.windows(8).position(|w| w == b"MPF\0II*\0").unwrap() + 4;
         assert_eq!(&out[mp_new + new_rel..mp_new + new_rel + 7], b"TRAILER");
+    }
+
+    #[test]
+    fn extra_pictures_are_read_and_cleaned_in_place() {
+        let t = Tmp::new("jpeg-extra");
+        let one = sample();
+        let mut b = one.clone();
+        b.extend(b"filler");
+        b.extend(&one);
+        b.extend(b"the end of the file");
+        let src = t.file("a.jpg", &b);
+        let ex = read(&src).unwrap();
+        assert!(has(&ex, "jpeg:extra1:exif:gps"));
+        assert_eq!(value(&ex, "jpeg:extra1:exif:0x0110"), Some(s::MODEL));
+        let dst = t.path("b.jpg");
+        clean(
+            &src,
+            &dst,
+            &CleanOptions::only(&[Category::Location, Category::People]),
+        )
+        .unwrap();
+        let c = std::fs::read(&dst).unwrap();
+        let ex = read(&dst).unwrap();
+        assert!(ex.gps.is_none() && !has(&ex, "jpeg:extra1:exif:gps"));
+        assert!(!c
+            .windows(s::ARTIST.len())
+            .any(|w| w == s::ARTIST.as_bytes()));
+        assert_eq!(value(&ex, "jpeg:extra1:exif:0x0110"), Some(s::MODEL));
+        // Positions counted from the end or from the main picture still fit.
+        let (old, new) = (parse(&b).unwrap().trailer, parse(&c).unwrap().trailer);
+        assert_eq!(old.len(), new.len());
+        assert!(new.ends_with(b"the end of the file"));
+        let at = extra_pictures(&new)[0].0;
+        assert_eq!(at, extra_pictures(&old)[0].0);
+        same_pixels(&one, &new[at..]);
+        same_pixels(&b, &c);
     }
 
     #[test]

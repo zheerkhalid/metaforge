@@ -13,6 +13,7 @@
 //! temporary file and moves it into place. Modules never touch `src`.
 
 pub mod audio;
+mod embedded;
 pub mod exif;
 pub mod gif;
 pub mod heif;
@@ -21,6 +22,7 @@ pub mod imgutil;
 pub mod iptc;
 pub mod jpeg;
 pub mod mp4;
+mod mp4track;
 pub mod odf;
 pub mod ooxml;
 pub mod pdf;
@@ -70,9 +72,7 @@ pub fn clean(format: Format, src: &Path, dst: &Path, opts: &CleanOptions) -> Res
             audio::clean(src, dst, opts)
         }
         Format::Mp4 | Format::Mov => mp4::clean(src, dst, opts),
-        Format::Other => std::fs::copy(src, dst)
-            .map(|_| ())
-            .map_err(|e| e.to_string()),
+        Format::Other => crate::util::copy_writable(src, dst),
     }
 }
 

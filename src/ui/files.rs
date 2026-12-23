@@ -631,15 +631,15 @@ impl App {
             self.current = Some(i);
             ui.set_min_width(200.0);
             if ui.button(Icon::BROOM.with("Clean for sharing")).clicked() {
-                self.open_clean();
+                self.on_row(i, App::open_clean);
                 ui.close_menu();
             }
             if ui.button(Icon::EDIT.with("Edit details")).clicked() {
-                self.open_edit();
+                self.on_row(i, App::open_edit);
                 ui.close_menu();
             }
             if ui.button(Icon::CALENDAR.with("File dates")).clicked() {
-                self.open_dates();
+                self.on_row(i, App::open_dates);
                 ui.close_menu();
             }
             ui.separator();
@@ -657,10 +657,7 @@ impl App {
                 ui.close_menu();
             }
             if ui.button(Icon::DELETE.with("Remove from list")).clicked() {
-                for (k, item) in self.items.iter_mut().enumerate() {
-                    item.selected = k == i;
-                }
-                self.remove_selection();
+                self.on_row(i, App::remove_selection);
                 ui.close_menu();
             }
         });
@@ -1270,7 +1267,9 @@ mod tests {
         assert_eq!(count(ListFilter::All, "quarterly"), 1);
         assert!(count(ListFilter::All, "jordan blake") >= 2);
         assert_eq!(count(ListFilter::All, "ئاسۆ"), 1);
-        assert_eq!(count(ListFilter::Location, "docx"), 0);
+        // The demo's document has a location only through a picture in it.
+        assert_eq!(count(ListFilter::Location, "docx"), 1);
+        assert_eq!(count(ListFilter::Location, "xlsx"), 0);
         assert_eq!(count(ListFilter::All, "no-such-thing-zz"), 0);
     }
 

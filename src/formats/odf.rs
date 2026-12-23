@@ -7,6 +7,7 @@
 //! content.xml / styles.xml. Cleaning keeps `mimetype` first and stored and
 //! keeps META-INF/manifest.xml in step with dropped parts.
 
+use super::embedded;
 use super::ooxml::NEUTRAL;
 use super::xmlutil::{anonymize_path, collect, esc, transform, user_in_path, Act, El};
 use super::zipx::{self, Entry, Zip};
@@ -530,6 +531,13 @@ pub fn read(path: &Path) -> Result<Extract> {
             .flag(Flag::Names),
         );
     }
+    let mut pictures = embedded::Pictures::default();
+    for name in names.iter().filter(|n| embedded::is_picture(n)) {
+        if let Ok(Some(b)) = z.read(name) {
+            pictures.add(name, &b);
+        }
+    }
+    pictures.finish("odf", &mut x);
     if names.iter().any(|n| n == "META-INF/documentsignatures.xml") {
         x.notes.push(
             "The document is digitally signed; changing it removes the signature's validity."
@@ -628,6 +636,11 @@ pub fn clean(src: &Path, dst: &Path, opts: &CleanOptions) -> Result<()> {
         };
         if let Some(out) = replaced {
             plan.insert(name.clone(), Entry::Replace(out.into_bytes()));
+        }
+    }
+    for name in names.iter().filter(|n| embedded::is_picture(n)) {
+        if let Some(b) = z.read(name)?.and_then(|b| embedded::clean(&b, opts)) {
+            plan.entry(name.clone()).or_insert(Entry::Replace(b));
         }
     }
     zipx::rewrite(src, dst, plan, Vec::new(), opts.removes(Dates))

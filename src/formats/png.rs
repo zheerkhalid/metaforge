@@ -32,8 +32,19 @@ impl Chunk {
     }
 }
 
-/// The chunks, and whether the file ended properly with IEND.
-fn parse(b: &[u8]) -> Result<(Vec<Chunk>, bool)> {
+/// How the file ends.
+struct Tail {
+    /// It ended properly with IEND.
+    complete: bool,
+    /// A chunk that is cut off: writing the file back would lose it.
+    lossy: bool,
+    /// Bytes after IEND. Some programs save a smaller picture over a larger
+    /// one and leave the rest of the old picture there.
+    after: Vec<u8>,
+}
+
+/// The chunks, and how the file ends.
+fn parse(b: &[u8]) -> Result<(Vec<Chunk>, Tail)> {
     if !b.starts_with(SIG) {
         return Err("This is not a PNG picture.".into());
     }
@@ -54,13 +65,32 @@ fn parse(b: &[u8]) -> Result<(Vec<Chunk>, bool)> {
         });
         p += 12 + len;
         if &typ == b"IEND" {
-            return Ok((out, true));
+            let tail = Tail {
+                complete: true,
+                lossy: false,
+                after: b[p..].to_vec(),
+            };
+            return Ok((out, tail));
         }
     }
     if out.is_empty() {
         return Err("The PNG file is cut short.".into());
     }
-    Ok((out, false))
+    let tail = Tail {
+        complete: false,
+        lossy: p < b.len(),
+        after: Vec::new(),
+    };
+    Ok((out, tail))
+}
+
+/// The chunks of a file that can be written back without loss.
+fn parse_whole(b: &[u8]) -> Result<(Vec<Chunk>, Vec<u8>)> {
+    let (chunks, tail) = parse(b)?;
+    if tail.lossy {
+        return Err(imgutil::CUT_SHORT.into());
+    }
+    Ok((chunks, tail.after))
 }
 
 fn write(chunks: &[Chunk]) -> Vec<u8> {
@@ -213,7 +243,7 @@ fn is_private(c: &Chunk) -> bool {
     c.typ[0].is_ascii_lowercase() && !KNOWN.contains(&&c.typ)
 }
 
-fn extract(chunks: &[Chunk], complete: bool) -> Extract {
+fn extract(chunks: &[Chunk], tail: &Tail) -> Extract {
     let mut ex = Extract {
         editable: vec![
             EditKey::Title,
@@ -226,7 +256,7 @@ fn extract(chunks: &[Chunk], complete: bool) -> Extract {
         ],
         ..Extract::default()
     };
-    if !complete {
+    if !tail.complete {
         ex.notes
             .push("The file seems cut short; only its first part was read.".into());
     }
@@ -326,14 +356,32 @@ fn extract(chunks: &[Chunk], complete: bool) -> Extract {
             _ => {}
         }
     }
+    if tail.after.iter().any(|&b| b != 0) {
+        ex.fields.push(
+            Field::new(
+                "png:trailer",
+                "Data after the picture",
+                format!(
+                    "{} bytes (may be a part of an earlier picture)",
+                    tail.after.len()
+                ),
+                Category::Hidden,
+                "PNG",
+            )
+            .flag(Flag::Hidden),
+        );
+    }
     finish(&mut ex);
     ex
 }
 
 pub fn read(path: &Path) -> Result<Extract> {
-    let b = read_file(path)?;
-    let (chunks, complete) = parse(&b)?;
-    Ok(extract(&chunks, complete))
+    extract_bytes(&read_file(path)?)
+}
+
+pub fn extract_bytes(b: &[u8]) -> Result<Extract> {
+    let (chunks, tail) = parse(b)?;
+    Ok(extract(&chunks, &tail))
 }
 
 /// A chunk after cleaning (`None` drops it).
@@ -378,10 +426,17 @@ fn clean_chunk(c: &Chunk, opts: &CleanOptions) -> Option<Chunk> {
 }
 
 pub fn clean(src: &Path, dst: &Path, opts: &CleanOptions) -> Result<()> {
-    let b = read_file(src)?;
-    let (chunks, _) = parse(&b)?;
-    let out: Vec<Chunk> = chunks.iter().filter_map(|c| clean_chunk(c, opts)).collect();
-    write_file(dst, &write(&out))
+    write_file(dst, &clean_bytes(&read_file(src)?, opts)?)
+}
+
+pub fn clean_bytes(b: &[u8], opts: &CleanOptions) -> Result<Vec<u8>> {
+    let (chunks, after) = parse_whole(b)?;
+    let kept: Vec<Chunk> = chunks.iter().filter_map(|c| clean_chunk(c, opts)).collect();
+    let mut out = write(&kept);
+    if !drops(opts, Category::Hidden) {
+        out.extend(after);
+    }
+    Ok(out)
 }
 
 fn edit_chunks(mut chunks: Vec<Chunk>, edits: &[Edit]) -> Result<Vec<Chunk>> {
@@ -451,8 +506,10 @@ fn edit_chunks(mut chunks: Vec<Chunk>, edits: &[Edit]) -> Result<Vec<Chunk>> {
 
 pub fn edit(src: &Path, dst: &Path, edits: &[Edit]) -> Result<()> {
     let b = read_file(src)?;
-    let (chunks, _) = parse(&b)?;
-    write_file(dst, &write(&edit_chunks(chunks, edits)?))
+    let (chunks, after) = parse_whole(&b)?;
+    let mut out = write(&edit_chunks(chunks, edits)?);
+    out.extend(after);
+    write_file(dst, &out)
 }
 
 fn text(key: &str, value: &str) -> Chunk {
@@ -582,6 +639,31 @@ mod tests {
         let blob = exif::sample(None).to_bytes();
         let txt = raw_profile_text("exif", &blob);
         assert_eq!(raw_profile(&txt).unwrap(), blob);
+    }
+
+    #[test]
+    fn cut_short_files_are_not_rewritten() {
+        cut_short("png-cut", &sample(), "png", clean, edit);
+    }
+
+    #[test]
+    fn data_after_the_picture_is_found() {
+        let t = Tmp::new("png-after");
+        let mut b = sample();
+        b.extend(b"rest of the uncropped picture");
+        let src = t.file("a.png", &b);
+        assert!(has(&read(&src).unwrap(), "png:trailer"));
+        let dst = t.path("b.png");
+        let kept = |p: &Path| {
+            let c = std::fs::read(p).unwrap();
+            c.ends_with(b"uncropped picture")
+        };
+        clean(&src, &dst, &CleanOptions::only(&[Category::Location])).unwrap();
+        assert!(kept(&dst));
+        edit(&src, &dst, &[Edit::set(EditKey::Title, "x")]).unwrap();
+        assert!(kept(&dst));
+        clean(&src, &dst, &CleanOptions::everything()).unwrap();
+        assert!(!kept(&dst) && !has(&read(&dst).unwrap(), "png:trailer"));
     }
 
     #[test]

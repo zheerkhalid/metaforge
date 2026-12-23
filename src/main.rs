@@ -7,7 +7,11 @@ use metaforge::{cli, context_menu, settings, sys};
 use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // (Not `args()`, which panics on names that are not valid Unicode.)
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let value = |flag: &str| {
         args.iter()
@@ -84,14 +88,14 @@ fn main() -> eframe::Result<()> {
 
     // One window: further copies hand their paths over and exit.
     let Some(_instance) = sys::single_instance("MetaForge.Window") else {
-        if !files.is_empty() {
-            let intent = if clean_now {
-                Intent::Clean
-            } else {
-                Intent::Show
-            };
-            let _ = handoff::send(&settings::app_dir(), intent, &files);
-        }
+        let intent = if clean_now {
+            Intent::Clean
+        } else {
+            Intent::Show
+        };
+        // Without files this just brings the open window to the front.
+        sys::allow_foreground();
+        let _ = handoff::send(&settings::app_dir(), intent, &files);
         return Ok(());
     };
     ui::run(

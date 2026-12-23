@@ -28,6 +28,15 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+pub fn days_in_month(year: i64, month: u32) -> u32 {
+    let (ny, nm) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    (days_from_civil(ny, nm, 1) - days_from_civil(year, month, 1)) as u32
+}
+
 /// A calendar date and time without a zone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DateTime {
@@ -108,7 +117,7 @@ impl DateTime {
             second: get(5, 0),
         };
         let valid = (1..=12).contains(&dt.month)
-            && (1..=31).contains(&dt.day)
+            && (1..=days_in_month(year, dt.month)).contains(&dt.day)
             && dt.hour < 24
             && dt.minute < 60
             && dt.second < 61;
@@ -132,25 +141,64 @@ impl DateTime {
     }
 }
 
-/// Seconds to add to UTC to get local time, right now.
 #[cfg(windows)]
-pub fn local_offset() -> i64 {
-    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
-    let mut tz = TIME_ZONE_INFORMATION::default();
-    // SAFETY: plain out-parameter call.
-    let id = unsafe { GetTimeZoneInformation(&mut tz) };
-    let mut bias = tz.Bias;
-    match id {
-        1 => bias += tz.StandardBias,
-        2 => bias += tz.DaylightBias,
-        _ => {}
+fn to_systemtime(dt: DateTime) -> windows::Win32::Foundation::SYSTEMTIME {
+    windows::Win32::Foundation::SYSTEMTIME {
+        wYear: dt.year as u16,
+        wMonth: dt.month as u16,
+        wDayOfWeek: 0,
+        wDay: dt.day as u16,
+        wHour: dt.hour as u16,
+        wMinute: dt.minute as u16,
+        wSecond: dt.second.min(59) as u16,
+        wMilliseconds: 0,
     }
-    -(bias as i64) * 60
+}
+
+#[cfg(windows)]
+fn from_systemtime(t: windows::Win32::Foundation::SYSTEMTIME) -> DateTime {
+    DateTime {
+        year: t.wYear as i64,
+        month: t.wMonth as u32,
+        day: t.wDay as u32,
+        hour: t.wHour as u32,
+        minute: t.wMinute as u32,
+        second: t.wSecond as u32,
+    }
+}
+
+/// A UTC date and time as local time, with the summer-time rule of that date
+/// (not of today), as Explorer shows it.
+#[cfg(windows)]
+fn utc_to_local(dt: DateTime) -> DateTime {
+    use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTimeEx;
+    let mut out = Default::default();
+    // SAFETY: plain in and out parameters.
+    match unsafe { SystemTimeToTzSpecificLocalTimeEx(None, &to_systemtime(dt), &mut out) } {
+        Ok(()) => from_systemtime(out),
+        Err(_) => dt,
+    }
+}
+
+#[cfg(windows)]
+fn local_to_utc(dt: DateTime) -> DateTime {
+    use windows::Win32::System::Time::TzSpecificLocalTimeToSystemTimeEx;
+    let mut out = Default::default();
+    // SAFETY: plain in and out parameters.
+    match unsafe { TzSpecificLocalTimeToSystemTimeEx(None, &to_systemtime(dt), &mut out) } {
+        Ok(()) => from_systemtime(out),
+        Err(_) => dt,
+    }
 }
 
 #[cfg(not(windows))]
-pub fn local_offset() -> i64 {
-    0
+fn utc_to_local(dt: DateTime) -> DateTime {
+    dt
+}
+
+#[cfg(not(windows))]
+fn local_to_utc(dt: DateTime) -> DateTime {
+    dt
 }
 
 pub fn unix_of(t: SystemTime) -> i64 {
@@ -170,12 +218,15 @@ pub fn system_time(unix: i64) -> SystemTime {
 
 /// A file time as local `YYYY-MM-DD HH:MM:SS`.
 pub fn local_text(t: SystemTime) -> String {
-    DateTime::from_unix(unix_of(t) + local_offset()).text()
+    utc_to_local(DateTime::from_unix(unix_of(t))).text()
 }
 
-/// A local date and time (as metadata stores it) as a file time.
-pub fn from_local(dt: DateTime) -> SystemTime {
-    system_time(dt.to_unix() - local_offset())
+/// A local date and time (as metadata stores it) as a file time. `None` for
+/// years a Windows file date cannot hold.
+pub fn from_local(dt: DateTime) -> Option<SystemTime> {
+    (1602..=9998)
+        .contains(&dt.year)
+        .then(|| system_time(local_to_utc(dt).to_unix()))
 }
 
 /// Human-readable size.
@@ -209,7 +260,35 @@ pub fn safe_file_name(name: &str) -> String {
             }
         })
         .collect();
-    cleaned.trim().trim_end_matches('.').to_string()
+    // Room for " (2)" and an extension within Windows' 255 characters.
+    let short: String = cleaned.trim().chars().take(230).collect();
+    let name = short.trim_end_matches(['.', ' ']).to_string();
+    let device = name.split('.').next().unwrap_or("").trim().to_uppercase();
+    let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (device.len() == 4
+            && (device.starts_with("COM") || device.starts_with("LPT"))
+            && device.ends_with(|c: char| c.is_ascii_digit()));
+    if reserved {
+        format!("_{name}")
+    } else {
+        name
+    }
+}
+
+/// Copies a file so that the copy can be changed: a read-only original gives
+/// a normal copy, not another read-only file.
+pub fn copy_writable(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    std::fs::copy(src, dst).map_err(|e| format!("Could not write the copy: {e}"))?;
+    let mut perm = std::fs::metadata(dst)
+        .map_err(|e| format!("Could not write the copy: {e}"))?
+        .permissions();
+    if perm.readonly() {
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(dst, perm)
+            .map_err(|e| format!("Could not write the copy: {e}"))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -255,6 +334,36 @@ mod tests {
         assert!(DateTime::parse("hello").is_none());
         assert!(DateTime::parse("2024:13:01 00:00:00").is_none());
         assert_eq!(DateTime::parse(want).unwrap().exif(), "2024:05:01 10:20:30");
+    }
+
+    #[test]
+    fn impossible_dates_are_refused() {
+        assert!(DateTime::parse("2024-02-31 10:00:00").is_none());
+        assert!(DateTime::parse("2023-02-29").is_none());
+        assert!(DateTime::parse("2024-02-29").is_some());
+        assert!(DateTime::parse("2024-12-31").is_some());
+        assert!(from_local(DateTime::parse("1500-01-01").unwrap()).is_none());
+    }
+
+    #[test]
+    fn local_time_round_trips_in_every_season() {
+        for t in [
+            "2024-01-15 12:00:00",
+            "2024-07-15 12:00:00",
+            "1999-10-02 03:04:05",
+        ] {
+            let st = from_local(DateTime::parse(t).unwrap()).unwrap();
+            assert_eq!(local_text(st), t);
+        }
+    }
+
+    #[test]
+    fn unusable_names_are_repaired() {
+        assert_eq!(safe_file_name("con"), "_con");
+        assert_eq!(safe_file_name("LPT1.a"), "_LPT1.a");
+        assert_eq!(safe_file_name("console"), "console");
+        assert_eq!(safe_file_name("a . "), "a");
+        assert_eq!(safe_file_name(&"x".repeat(400)).len(), 230);
     }
 
     #[test]

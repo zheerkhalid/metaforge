@@ -52,23 +52,51 @@ fn value(args: &[String], flag: &str) -> Option<String> {
         .cloned()
 }
 
-/// `--show`: prints the fields of one or more files.
-pub fn show(args: &[String]) -> i32 {
-    let paths: Vec<PathBuf> = values_after(args, "--show")
+/// The options `--clean` understands; anything else is a typing mistake that
+/// must not be ignored (a misspelt `--preset` would remove the wrong things).
+const CLEAN_OPTIONS: &[&str] = &[
+    "--clean",
+    "--preset",
+    "--remove",
+    "--out",
+    "--suffix",
+    "--replace",
+    "--drop-orientation",
+    "--drop-color-profile",
+    "--new-file-dates",
+    "--json",
+];
+
+/// The files to work on, and whether every given path exists (missing ones
+/// are named on the error output).
+fn files_of(args: &[String], flag: &str) -> (Vec<PathBuf>, bool) {
+    let paths: Vec<PathBuf> = values_after(args, flag)
         .into_iter()
         .map(PathBuf::from)
         .collect();
-    if paths.is_empty() {
+    let missing = engine::missing(&paths);
+    for p in &missing {
+        eprintln!("Not found: {}", p.display());
+    }
+    (engine::expand(&paths), missing.is_empty())
+}
+
+/// `--show`: prints the fields of one or more files.
+pub fn show(args: &[String]) -> i32 {
+    if values_after(args, "--show").is_empty() {
         eprintln!("--show needs a file.");
         return 2;
     }
-    let metas: Vec<_> = engine::expand(&paths)
-        .iter()
-        .map(|p| engine::inspect(p))
-        .collect();
+    let (files, found) = files_of(args, "--show");
+    let metas: Vec<_> = files.iter().map(|p| engine::inspect(p)).collect();
+    let code = if found && metas.iter().all(|m| m.error.is_none()) {
+        0
+    } else {
+        1
+    };
     if args.iter().any(|a| a == "--json") {
         println!("{}", engine::to_json(&metas));
-        return 0;
+        return code;
     }
     for m in &metas {
         println!("{}", m.path.display());
@@ -98,11 +126,29 @@ pub fn show(args: &[String]) -> i32 {
         }
         println!();
     }
-    0
+    code
 }
 
 /// Parses the clean options from the command line.
 pub fn parse_job(args: &[String]) -> Result<CleanJob, String> {
+    if let Some(bad) = args
+        .iter()
+        .find(|a| a.starts_with("--") && !CLEAN_OPTIONS.contains(&a.as_str()))
+    {
+        return Err(format!("Unknown option {bad}. See --help."));
+    }
+    for flag in ["--preset", "--remove", "--out", "--suffix"] {
+        if args.iter().any(|a| a == flag) && value(args, flag).is_none_or(|v| v.starts_with("--")) {
+            return Err(format!("{flag} needs a value."));
+        }
+    }
+    let targets = ["--replace", "--out", "--suffix"]
+        .iter()
+        .filter(|f| args.iter().any(|a| a == *f))
+        .count();
+    if targets > 1 {
+        return Err("Use only one of --replace, --out and --suffix.".into());
+    }
     let preset = match value(args, "--preset") {
         Some(p) => Preset::from_key(&p).ok_or_else(|| format!("Unknown preset \"{p}\"."))?,
         None if args.iter().any(|a| a == "--remove") => Preset::Custom,
@@ -146,14 +192,10 @@ pub fn clean(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let paths: Vec<PathBuf> = values_after(args, "--clean")
-        .into_iter()
-        .map(PathBuf::from)
-        .collect();
-    let files = engine::expand(&paths);
+    let (files, found) = files_of(args, "--clean");
     if files.is_empty() {
         eprintln!("No files to clean.");
-        return 2;
+        return if found { 2 } else { 1 };
     }
     let json = args.iter().any(|a| a == "--json");
     let cancel = std::sync::atomic::AtomicBool::new(false);
@@ -193,7 +235,7 @@ pub fn clean(args: &[String]) -> i32 {
             summary.not_verified
         );
     }
-    if summary.failed + summary.not_verified > 0 {
+    if summary.failed + summary.not_verified > 0 || !found {
         1
     } else {
         0
@@ -202,18 +244,19 @@ pub fn clean(args: &[String]) -> i32 {
 
 /// `--export`: all metadata of files to CSV or JSON.
 pub fn export(args: &[String]) -> i32 {
-    let paths: Vec<PathBuf> = values_after(args, "--export")
-        .into_iter()
+    let Some(out) = value(args, "--out")
+        .filter(|v| !v.starts_with("--"))
         .map(PathBuf::from)
-        .collect();
-    let Some(out) = value(args, "--out").map(PathBuf::from) else {
+    else {
         eprintln!("--export needs --out <file.csv|file.json>.");
         return 2;
     };
-    let metas: Vec<_> = engine::expand(&paths)
-        .iter()
-        .map(|p| engine::inspect(p))
-        .collect();
+    let (files, found) = files_of(args, "--export");
+    if files.is_empty() {
+        eprintln!("No files to export.");
+        return if found { 2 } else { 1 };
+    }
+    let metas: Vec<_> = files.iter().map(|p| engine::inspect(p)).collect();
     let text = if out
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("json"))
@@ -225,7 +268,11 @@ pub fn export(args: &[String]) -> i32 {
     match std::fs::write(&out, text) {
         Ok(()) => {
             println!("{} files written to {}", metas.len(), out.display());
-            0
+            if found {
+                0
+            } else {
+                1
+            }
         }
         Err(e) => {
             eprintln!("{}: {e}", out.display());
@@ -243,6 +290,28 @@ mod tests {
     }
 
     #[test]
+    fn missing_files_are_an_error() {
+        let dir = std::env::temp_dir().join(format!("metaforge-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let there = dir.join("a.txt").to_string_lossy().into_owned();
+        let gone = dir.join("gone.jpg").to_string_lossy().into_owned();
+        let csv = dir.join("out.csv").to_string_lossy().into_owned();
+        std::fs::write(&there, b"x").unwrap();
+        let run = |f: fn(&[String]) -> i32, a: &[&str]| {
+            f(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(run(show, &["--show", &there]), 0);
+        assert_eq!(run(show, &["--show", &gone]), 1);
+        assert_eq!(run(clean, &["--clean", &gone]), 1);
+        assert_eq!(run(clean, &["--clean", &there, &gone]), 1);
+        assert_eq!(run(export, &["--export", &gone, "--out", &csv]), 1);
+        assert!(!std::path::Path::new(&csv).exists());
+        assert_eq!(run(export, &["--export", "--out", &csv]), 2);
+        assert_eq!(run(export, &["--export", &there, "--out", &csv]), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn job_parsing() {
         let j = parse_job(&args("--clean a.jpg")).unwrap();
         assert!(j.opts.is_everything());
@@ -256,6 +325,10 @@ mod tests {
         assert_eq!(j.output, Output::Replace);
         assert!(parse_job(&args("--clean a --preset custom")).is_err());
         assert!(parse_job(&args("--clean a --remove nonsense")).is_err());
+        assert!(parse_job(&args("--clean a --out")).is_err());
+        assert!(parse_job(&args("--clean a --out --json")).is_err());
+        assert!(parse_job(&args("--clean a --repalce")).is_err());
+        assert!(parse_job(&args("--clean a --replace --out b")).is_err());
         assert_eq!(
             values_after(&args("--clean a b --out c"), "--clean"),
             vec!["a".to_string(), "b".to_string()]

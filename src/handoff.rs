@@ -22,7 +22,8 @@ pub fn inbox_dir(app_dir: &Path) -> PathBuf {
     app_dir.join("inbox")
 }
 
-/// Leaves paths for the window that is already open.
+/// Leaves paths for the window that is already open. That window has its own
+/// working folder, so relative paths are completed here.
 pub fn send(app_dir: &Path, intent: Intent, paths: &[PathBuf]) -> Result<(), String> {
     let dir = inbox_dir(app_dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -37,7 +38,8 @@ pub fn send(app_dir: &Path, intent: Intent, paths: &[PathBuf]) -> Result<(), Str
     };
     for p in paths {
         body.push('\n');
-        body.push_str(&p.to_string_lossy());
+        let full = std::path::absolute(p).unwrap_or_else(|_| p.clone());
+        body.push_str(&full.to_string_lossy());
     }
     // Write under a temporary name first so the window never reads half a note.
     let tmp = dir.join(format!("{name}.part"));
@@ -45,11 +47,12 @@ pub fn send(app_dir: &Path, intent: Intent, paths: &[PathBuf]) -> Result<(), Str
     std::fs::rename(&tmp, dir.join(format!("{name}.txt"))).map_err(|e| e.to_string())
 }
 
-/// Collects (and removes) the notes left by other copies.
-pub fn drain(app_dir: &Path) -> Vec<(Intent, PathBuf)> {
+/// Collects (and removes) the notes left by other copies. `None` means there
+/// were none; an empty list is a request to just show the window.
+pub fn drain(app_dir: &Path) -> Option<Vec<(Intent, PathBuf)>> {
     let dir = inbox_dir(app_dir);
     let Ok(rd) = std::fs::read_dir(&dir) else {
-        return Vec::new();
+        return None;
     };
     let mut notes: Vec<(SystemTime, PathBuf)> = rd
         .flatten()
@@ -61,7 +64,7 @@ pub fn drain(app_dir: &Path) -> Vec<(Intent, PathBuf)> {
         .collect();
     notes.sort();
     let now = SystemTime::now();
-    let mut out = Vec::new();
+    let mut out = None;
     for (modified, path) in notes {
         let age = now.duration_since(modified).unwrap_or_default();
         let is_note = path.extension().map(|x| x == "txt").unwrap_or(false);
@@ -72,7 +75,7 @@ pub fn drain(app_dir: &Path) -> Vec<(Intent, PathBuf)> {
                     Some("clean") => Intent::Clean,
                     _ => Intent::Show,
                 };
-                out.extend(
+                out.get_or_insert_with(Vec::new).extend(
                     lines
                         .filter(|l| !l.trim().is_empty())
                         .map(|l| (intent, PathBuf::from(l))),
@@ -100,11 +103,18 @@ mod tests {
             &[PathBuf::from("C:\\b.pdf"), PathBuf::from("C:\\c.mp3")],
         )
         .unwrap();
-        let got = drain(&dir);
+        let got = drain(&dir).unwrap();
         assert_eq!(got.len(), 3);
         assert_eq!(got[0], (Intent::Clean, PathBuf::from("C:\\a\\وێنە.jpg")));
         assert_eq!(got[2], (Intent::Show, PathBuf::from("C:\\c.mp3")));
-        assert!(drain(&dir).is_empty());
+        assert!(drain(&dir).is_none());
+        // Started again without files: only a request to come to the front.
+        send(&dir, Intent::Show, &[]).unwrap();
+        assert_eq!(drain(&dir), Some(Vec::new()));
+        // A relative path is completed with the sender's folder.
+        send(&dir, Intent::Show, &[PathBuf::from("a.jpg")]).unwrap();
+        let got = drain(&dir).unwrap();
+        assert_eq!(got[0].1, std::env::current_dir().unwrap().join("a.jpg"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

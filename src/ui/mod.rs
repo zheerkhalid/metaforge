@@ -4,7 +4,7 @@
 mod app;
 mod bidi;
 mod clean;
-mod dialogs;
+pub(crate) mod dialogs;
 mod files;
 mod pages;
 mod theme;

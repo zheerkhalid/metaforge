@@ -646,9 +646,7 @@ fn read_hidden(doc: &Document, ex: &mut Extract) {
 // Cleaning and editing
 
 fn page_contents(doc: &Document) -> Vec<Vec<u8>> {
-    doc.page_iter()
-        .map(|p| doc.get_page_content(p))
-        .collect()
+    doc.page_iter().map(|p| doc.get_page_content(p)).collect()
 }
 
 /// Replaces (or with `None` removes) the catalog's XMP packet.

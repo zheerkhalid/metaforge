@@ -262,6 +262,17 @@ pub fn strip_iim(data: &[u8], opts: &CleanOptions) -> Option<Vec<u8>> {
 /// Applies edits to IIM data (an empty input starts a new record).
 pub fn edit_iim(data: &[u8], edits: &[Edit]) -> Result<Option<Vec<u8>>> {
     let mut sets = parse_iim(data);
+    // The result is marked as UTF-8: older text must be UTF-8 too.
+    if !sets
+        .iter()
+        .any(|(r, d, v)| *r == 1 && *d == 90 && v == b"\x1b%G")
+    {
+        for (r, d, v) in &mut sets {
+            if *r == 2 && spec(*d).is_some() {
+                *v = text_of(v).into_bytes();
+            }
+        }
+    }
     for ed in edits {
         let v = ed.value.as_deref().map(str::trim).filter(|v| !v.is_empty());
         sets.retain(|(r, d, _)| *r != 2 || spec(*d).is_none_or(|s| s.edit != Some(ed.key)));
@@ -453,6 +464,19 @@ mod tests {
         assert_eq!(get(&f, "iptc:2:55").unwrap().value, s::TAKEN);
         assert!(get(&f, "iptc:irb:thumbnail").is_some());
         assert!(get(&f, "iptc:2:60").is_none());
+    }
+
+    #[test]
+    fn editing_converts_old_text_to_utf8() {
+        let old = write_iim(&[(2, 0, vec![0, 4]), (2, 90, b"M\xFCnchen".to_vec())]);
+        let new = edit_iim(&old, &[Edit::set(EditKey::Title, "وێنە")])
+            .unwrap()
+            .unwrap();
+        assert!(new.windows(8).any(|w| w == "München".as_bytes()));
+        assert_eq!(
+            get(&iim_fields(&new), "iptc:2:90").unwrap().value,
+            "München"
+        );
     }
 
     #[test]

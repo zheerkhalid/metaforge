@@ -80,7 +80,8 @@ fn parse_infe(b: &[u8], start: usize, end: usize) -> Option<Item> {
     p += 2; // protection index
     let typ: [u8; 4] = b.get(p..p + 4)?.try_into().ok()?;
     p += 4;
-    let (_, p) = cstr(b, p, end)?;
+    // (Some writers leave out the end mark of an empty name.)
+    let p = cstr(b, p, end).map_or(end, |x| x.1);
     let content_type = if &typ == b"mime" {
         cstr(b, p, end).map(|x| x.0).unwrap_or_default()
     } else {

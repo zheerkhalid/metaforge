@@ -29,12 +29,19 @@ pub fn streams(path: &Path) -> Vec<Stream> {
         FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard,
         WIN32_FIND_STREAM_DATA,
     };
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    // This function, unlike the ones Rust uses, stops at 260 characters
+    // without the "\\\\?\\" form of the path.
+    let mut long = path.as_os_str().to_string_lossy().into_owned();
+    if long.len() > 240 && !long.starts_with(r"\\?\") {
+        if let Ok(full) = std::path::absolute(path) {
+            let full = full.to_string_lossy().into_owned();
+            long = match full.strip_prefix(r"\\") {
+                Some(share) => format!(r"\\?\UNC\{share}"),
+                None => format!(r"\\?\{full}"),
+            };
+        }
+    }
+    let wide: Vec<u16> = long.encode_utf16().chain(std::iter::once(0)).collect();
     let mut out = Vec::new();
     let mut data = WIN32_FIND_STREAM_DATA::default();
     // SAFETY: the name is NUL-terminated and outlives the calls; the find
@@ -296,6 +303,21 @@ mod tests {
         assert_eq!(delete_all_streams(&file).unwrap(), 2);
         assert!(streams(&file).is_empty());
         assert_eq!(std::fs::read(&file).unwrap(), b"hello");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streams_of_very_long_paths() {
+        let dir = temp("long");
+        let mut deep = dir.clone();
+        while deep.as_os_str().len() < 300 {
+            deep.push("a folder with a rather long name");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let file = deep.join("download.txt");
+        std::fs::write(&file, b"x").unwrap();
+        write_stream(&file, "extra", b"secret").unwrap();
+        assert_eq!(streams(&file).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

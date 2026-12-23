@@ -26,6 +26,8 @@ struct Gif {
     /// Bytes after the trailer.
     after: Vec<u8>,
     complete: bool,
+    /// Something in the middle could not be read; writing would lose the rest.
+    lossy: bool,
 }
 
 /// The end of a sub-block chain starting at `p` (after its terminator).
@@ -79,6 +81,7 @@ fn parse(b: &[u8]) -> Result<Gif> {
         blocks: Vec::new(),
         after: Vec::new(),
         complete: false,
+        lossy: false,
     };
     while let Some(&intro) = b.get(p) {
         match intro {
@@ -109,6 +112,15 @@ fn parse(b: &[u8]) -> Result<Gif> {
             }
             _ => break,
         }
+    }
+    g.lossy = !g.complete && p < b.len();
+    Ok(g)
+}
+
+fn parse_whole(b: &[u8]) -> Result<Gif> {
+    let g = parse(b)?;
+    if g.lossy {
+        return Err(imgutil::CUT_SHORT.into());
     }
     Ok(g)
 }
@@ -295,7 +307,7 @@ fn clean_gif(g: &Gif, opts: &CleanOptions) -> Vec<u8> {
 
 pub fn clean(src: &Path, dst: &Path, opts: &CleanOptions) -> Result<()> {
     let b = read_file(src)?;
-    write_file(dst, &clean_gif(&parse(&b)?, opts))
+    write_file(dst, &clean_gif(&parse_whole(&b)?, opts))
 }
 
 fn edit_gif(mut g: Gif, edits: &[Edit]) -> Result<Vec<u8>> {
@@ -347,7 +359,7 @@ fn edit_gif(mut g: Gif, edits: &[Edit]) -> Result<Vec<u8>> {
 
 pub fn edit(src: &Path, dst: &Path, edits: &[Edit]) -> Result<()> {
     let b = read_file(src)?;
-    write_file(dst, &edit_gif(parse(&b)?, edits)?)
+    write_file(dst, &edit_gif(parse_whole(&b)?, edits)?)
 }
 
 /// A small GIF with a comment, an XMP packet, an ICC profile and a
@@ -451,6 +463,13 @@ mod tests {
         let b = std::fs::read(&dst).unwrap();
         assert_eq!(value(&read(&dst).unwrap(), "gif:comment"), Some("تێبینی"));
         same_pixels(&bare, &b);
+    }
+
+    #[test]
+    fn cut_short_files_are_not_rewritten() {
+        let mut b = sample();
+        b.pop(); // the end marker, which the test below must not miss
+        cut_short("gif-cut", &b, "gif", clean, edit);
     }
 
     #[test]
